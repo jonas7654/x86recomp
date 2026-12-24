@@ -40,11 +40,14 @@
 // and varyings at fixed locations per semantic (VaryingLocation), so any
 // vertex shader pairs with any pixel shader without linking.
 
+#include <array>
 #include <bitset>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "runtime/hlsl/kill_plan.h"
 
 namespace recomp::hlsl {
 
@@ -175,6 +178,10 @@ struct Program {
   std::vector<Constant> constants;
   std::vector<Semantic> inputs;    // vertex shaders: r_fetch slot -> semantic
   std::vector<Semantic> varyings;  // written (vertex) or read (pixel)
+  // ps_3_0 bytecode: by VaryingLocation, the mask of the components the
+  // shader declares of an input (dcl; bit 0: x), the only ones it may read.
+  // 0: not known (other models, HLSL source, vertex shaders).
+  std::array<uint8_t, 32> varying_reads{};
   uint32_t color_outputs = 0;      // pixel shaders: mask of COLORn written
   bool writes_depth = false, writes_point_size = false;
   std::vector<Sampler> samplers;
@@ -188,6 +195,16 @@ struct Program {
   // -1: not known to be so, and position_note says why.
   int position_matrix = -1;
   std::string position_note;
+  // Vertex shaders from bytecode: the POSITION output's components, each as
+  // scale * a component of the POSITION input + offset, by numbers the
+  // shader defines itself alone (a full-target quad's: x * 2 - 1, y * 2 - 1,
+  // 0, 1). `known` false: not made so.
+  struct PositionLanes {
+    bool known = false;
+    uint8_t lane[4] = {};
+    float scale[4] = {}, offset[4] = {};
+  };
+  PositionLanes position_lanes;
   // Bytecode: the float registers c0-c255 read by number (not through a0
   // or aL, not ones the shader defines).
   std::bitset<256> float_reads;
@@ -218,6 +235,10 @@ struct Program {
   // many of them are in subroutines. Not serialized.
   int ray_shadow_sampler = -1;
   uint32_t ray_shadow_stub_calls = 0;
+  // Bytecode with TranslateOptions::kill_plan: what a pixel shader's
+  // texkills test, where that follows from registers, the pixel's position
+  // and one small texture (kill_plan.h). Not serialized.
+  KillPlan kill_plan;
 };
 
 // D3DXSHADER flags that change the translation.
@@ -282,6 +303,7 @@ struct TranslateOptions {
   // Program::pixel_alpha and moved_lanes found (for ray tracing; the
   // translation is the same either way).
   bool coverage = false;
+  bool kill_plan = false;  // Program::kill_plan found
   RayReflectionCall ray_reflection;
   RayShadowCall ray_shadow;
 };

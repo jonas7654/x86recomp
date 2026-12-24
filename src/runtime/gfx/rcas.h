@@ -58,15 +58,14 @@ inline float RcasConstant(float amount) {
 }
 
 // rcas_cs: src (any 0..1 colour format) to out, the same size; buffer 0
-// is RcasConstant's value. One thread a pixel.
+// is RcasConstant's value. One thread a pixel. rcas_fs: the same pixel as
+// a render pass's colour 0 (RECOMP_TAA_RENDER_SHARP: no shader writes to
+// the back buffers); both go through rcas_at.
 inline constexpr const char kRcasMsl[] = R"(
 #include <metal_stdlib>
 using namespace metal;
-kernel void rcas_cs(texture2d<half, access::read> src [[texture(0)]],
-                    texture2d<half, access::write> out [[texture(1)]],
-                    constant float& con [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+static float3 rcas_at(texture2d<half, access::read> src, uint2 gid, float con) {
   const uint2 size = uint2(src.get_width(), src.get_height());
-  if (gid.x >= size.x || gid.y >= size.y) return;
   const int2 last = int2(size) - 1, g = int2(gid);
   //    b
   //  d e f
@@ -94,8 +93,36 @@ kernel void rcas_cs(texture2d<half, access::read> src [[texture(0)]],
   const float3 lobe3 = max(-hit_min, hit_max);
   float lobe = max(-(0.25 - 1.0 / 16.0), min(max(max(lobe3.r, lobe3.g), lobe3.b), 0.0)) * con;
   lobe *= nz;
-  const float3 o = (lobe * (b + d + h + f) + e) / (4.0 * lobe + 1.0);
-  out.write(half4(half3(saturate(o)), 1.0h), gid);
+  return (lobe * (b + d + h + f) + e) / (4.0 * lobe + 1.0);
+}
+kernel void rcas_cs(texture2d<half, access::read> src [[texture(0)]],
+                    texture2d<half, access::write> out [[texture(1)]],
+                    constant float& con [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= src.get_width() || gid.y >= src.get_height()) return;
+  out.write(half4(half3(saturate(rcas_at(src, gid, con))), 1.0h), gid);
+}
+fragment half4 rcas_fs(float4 pos [[position]], texture2d<half, access::read> src [[texture(0)]],
+                       constant float& con [[buffer(0)]]) {
+  return half4(half3(saturate(rcas_at(src, uint2(pos.xy), con))), 1.0h);
+}
+// rcas_fs in 16-bit float (RECOMP_RCAS_HALF): at most one step of 255 off, in some 2 % of a picture's pixels.
+constexpr sampler kRcasPoint(coord::normalized, filter::nearest, address::clamp_to_edge);
+fragment half4 rcas_half_fs(float4 pos [[position]], texture2d<half> src [[texture(0)]], constant float& con [[buffer(0)]]) {
+  const float2 uv = pos.xy / float2(src.get_width(), src.get_height());
+  const half3 b = saturate(src.sample(kRcasPoint, uv, level(0), int2(0, -1)).rgb), d = saturate(src.sample(kRcasPoint, uv, level(0), int2(-1, 0)).rgb);
+  const half3 e = saturate(src.sample(kRcasPoint, uv, level(0)).rgb), f = saturate(src.sample(kRcasPoint, uv, level(0), int2(1, 0)).rgb);
+  const half3 h = saturate(src.sample(kRcasPoint, uv, level(0), int2(0, 1)).rgb);
+  const half3 lw = half3(0.5h, 1.0h, 0.5h);
+  const half bL = dot(b, lw), dL = dot(d, lw), eL = dot(e, lw), fL = dot(f, lw), hL = dot(h, lw);
+  const half range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+  half nz = 0.25h * (bL + dL + fL + hL) - eL;
+  nz = 1.0h - 0.5h * saturate(abs(nz) / max(range, 1.0e-4h));
+  const half3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+  const half3 hit_min = select(min(mn4, e) / max(4.0h * mx4, 1.0e-4h), half3(1.0h), mx4 <= 0.0h);
+  const half3 hit_max = select((1.0h - max(mx4, e)) / min(4.0h * mn4 - 4.0h, -1.0e-3h), half3(-1.0h), mn4 >= 1.0h);
+  const half3 lobe3 = max(-hit_min, hit_max);
+  const half lobe = max(-(0.25h - 1.0h / 16.0h), min(max(max(lobe3.r, lobe3.g), lobe3.b), 0.0h)) * half(con) * nz;
+  return half4(saturate((lobe * (b + d + h + f) + e) / (4.0h * lobe + 1.0h)), 1.0h);
 }
 )";
 

@@ -18,6 +18,12 @@
 #include "runtime/hle/win32.h"
 #include "runtime/log.h"
 #include "runtime/watchdog.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_TV
+#include "tvos_watchdog_refs.h"
+#endif
+#endif
 
 namespace recomp::hle {
 
@@ -45,10 +51,29 @@ struct Slot {
   // its worker thread uploads textures while the main thread renders,
   // and neither our ddraw state nor the d3d9 device is reentrant.
   bool graphics;
+  // For the short way through CallThunk: whether it may be taken, name,
+  // and the bytes a stdcall handler's call pops.
+  bool plain;
+  const char* text;
+  uint32_t pops;
 };
 
 std::mutex g_slots_mu;  // serialises AddSlot
 std::deque<Slot> g_slots;  // under g_slots_mu; stable refs
+std::recursive_mutex g_graphics_mu;
+std::once_flag g_hle_env_once;
+const char* g_trace_filter = nullptr;
+double g_slow_ms = 0.0;
+bool g_slow_on = false;
+
+void InitHleEnv() {
+  std::call_once(g_hle_env_once, [] {
+    g_trace_filter = Env("TRACE_FILTER");
+    const char* e = Env("HLE_SLOW");
+    g_slow_ms = e ? std::atof(e) : 0.0;
+    g_slow_on = g_slow_ms > 0.0;
+  });
+}
 
 // CallThunk's view of g_slots, read without a lock (it runs on every
 // import call): index = (thunk - kThunkBase) / kThunkStride. AddSlot
@@ -74,6 +99,7 @@ gaddr ThunkBase() { return g_proc->x64 ? kThunkBase64 : kThunkBase; }
 gaddr ModuleRegion() { return g_proc->x64 ? kModuleRegion64 : kModuleRegion; }
 
 gaddr AddSlot(const std::string& dll, const std::string& name) {
+  InitHleEnv();
   std::lock_guard<std::mutex> l(g_slots_mu);
   for (size_t i = 0; i < g_slots.size(); i++)
     if (g_slots[i].dll == dll && g_slots[i].name == name)
@@ -81,8 +107,10 @@ gaddr AddSlot(const std::string& dll, const std::string& name) {
   if (g_slots.size() >= kMaxSlots) FatalF("thunk region exhausted");
   gaddr thunk = ThunkBase() + uint32_t(g_slots.size()) * kThunkStride;
   auto it = Registry().find({dll, name});
-  g_slots.push_back({dll, name, it == Registry().end() ? nullptr : &it->second,
-                     dll == "ddraw.dll"});
+  const Def* def = it == Registry().end() ? nullptr : &it->second;
+  g_slots.push_back({dll, name, def, dll == "ddraw.dll", def && dll != "ddraw.dll" && !g_proc->x64,
+                     nullptr, 4 + (def && def->nargs > 0 ? 4 * uint32_t(def->nargs) : 0)});
+  g_slots.back().text = g_slots.back().name.c_str();
   g_slot_table[g_slots.size() - 1].store(&g_slots.back(),
                                          std::memory_order_release);
   return thunk;
@@ -150,7 +178,42 @@ gaddr ImportThunk(const std::string& dll, const std::string& name) {
   return AddSlot(n, name);
 }
 
+std::atomic<bool> g_lean_thunks{false};
+
+void PrepareThunks() {
+  const char* e = std::getenv("RECOMP_LEAN_THUNKS");
+  if (!e || std::strcmp(e, "1") || Env("HLE_SLOW") || g_proc->x64) return;
+  WarnF("hle: import calls by the short way (RECOMP_LEAN_THUNKS)\n");
+  g_lean_thunks.store(true, std::memory_order_relaxed);
+}
+
 void CallThunk(Ctx& c, gaddr thunk) {
+  // The same as below for a 32-bit guest's call with nothing to trace,
+  // time or lock.
+  if (g_lean_thunks.load(std::memory_order_relaxed) && !g_trace) {
+    const gaddr at = thunk - kThunkBase;
+    const Slot* s = at < kDataExportOffset && at % kThunkStride == 0
+                        ? g_slot_table[at / kThunkStride].load(std::memory_order_acquire)
+                        : nullptr;
+    if (s && s->plain) {
+      struct Inside {
+        InsideImport& now;
+        const InsideImport saved;
+        Inside(InsideImport& t, const char* name, uint32_t ret) : now(t), saved(t) {
+          t = {name, ret, saved.depth + 1};
+        }
+        ~Inside() { now = saved; }
+      };
+      uint32_t r;
+      {
+        const Inside inside(t_inside, s->text, Rd32(c.esp));
+        r = uint32_t(s->def->fn(c));
+      }
+      c.eax = r;
+      c.esp += s->pops;
+      return;
+    }
+  }
   const bool x64 = g_proc->x64;
   const gaddr off = thunk - ThunkBase();
   size_t idx = off / kThunkStride;
@@ -184,20 +247,6 @@ void CallThunk(Ctx& c, gaddr thunk) {
            "x64 guests (HLE64) (return address %08llX)",
            s->dll.c_str(), s->name.c_str(), ret);
   const Def& d = *s->def;
-  // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.
-  static const char* filter = Env("TRACE_FILTER");
-  const bool trace = g_trace && (!filter || (s->dll + "!" + s->name).find(filter) !=
-                                                std::string::npos);
-  if (trace) {
-    std::string args;
-    for (int i = 0; i < std::max(d.nargs, 0) && i < 8; i++) {
-      char buf[24];
-      std::snprintf(buf, sizeof buf, i ? ", %llX" : "%llX", (unsigned long long)Arg(c, i));
-      args += buf;
-    }
-    TraceF("[%04X] %s!%s(%s) from %08llX\n", CurrentThread()->tid,
-           s->dll.c_str(), s->name.c_str(), args.c_str(), ret);
-  }
   // For hang dumps: which import this thread is inside (innermost). A
   // guest exception's unwind (GuestResume) may leave through the handler,
   // so this is undone on the way out either way.
@@ -215,30 +264,62 @@ void CallThunk(Ctx& c, gaddr thunk) {
       t_wd_hle_ret = saved_ret;
     }
   };
-  // <ID>_HLE_SLOW=ms: calls that took longer are logged, with the time
-  // spent waiting for the graphics lock.
-  static const double slow_ms = [] {
-    const char* e = Env("HLE_SLOW");
-    return e ? std::atof(e) : 0.0;
-  }();
-  uint64_t t0 = slow_ms > 0 ? platform::MonotonicNs() : 0, t_locked = t0;
   uint64_t r;
-  {
+#if defined(TARGET_OS_TV) && TARGET_OS_TV
+  static const bool refs = [] {
+    const char* e = std::getenv("GTAIV_WATCHDOG_REFS");
+    if (!e || *e != '1' || e[1]) return false;
+    WarnF("a15: watchdog refs enabled\n");
+    return true;
+  }();
+#else
+  constexpr bool refs = false;
+#endif
+  if (!g_trace && !g_slow_on && !s->graphics && !refs) [[likely]] {
     Inside inside(s->name.c_str(), ret);
-    static std::recursive_mutex graphics_mu;
-    std::unique_lock<std::recursive_mutex> gl;
-    if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(graphics_mu);
-    if (t0) t_locked = platform::MonotonicNs();
     r = d.fn(c);
+  } else {
+    // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.
+    const bool trace = g_trace && (!g_trace_filter || (s->dll + "!" + s->name).find(g_trace_filter) !=
+                                                          std::string::npos);
+    if (trace) {
+      std::string args;
+      for (int i = 0; i < std::max(d.nargs, 0) && i < 8; i++) {
+        char buf[24];
+        std::snprintf(buf, sizeof buf, i ? ", %llX" : "%llX", (unsigned long long)Arg(c, i));
+        args += buf;
+      }
+      TraceF("[%04X] %s!%s(%s) from %08llX\n", CurrentThread()->tid,
+             s->dll.c_str(), s->name.c_str(), args.c_str(), ret);
+    }
+    // <ID>_HLE_SLOW=ms: calls that took longer are logged, with the time
+    // spent waiting for the graphics lock.
+    uint64_t t0 = g_slow_on ? platform::MonotonicNs() : 0, t_locked = t0;
+    auto invoke = [&] {
+      std::unique_lock<std::recursive_mutex> gl;
+      if (s->graphics) gl = std::unique_lock<std::recursive_mutex>(g_graphics_mu);
+      if (t0) t_locked = platform::MonotonicNs();
+      r = d.fn(c);
+    };
+#if defined(TARGET_OS_TV) && TARGET_OS_TV
+    if (refs) {
+      WatchdogRefs inside(t_wd_hle_name, t_wd_hle_ret, t_hle_depth, s->name.c_str(), ret);
+      invoke();
+    } else
+#endif
+    {
+      Inside inside(s->name.c_str(), ret);
+      invoke();
+    }
+    if (t0) {
+      const uint64_t t1 = platform::MonotonicNs();
+      if (double(t1 - t0) / 1e6 > g_slow_ms)
+        std::fprintf(stderr, "slow: thread %04X %s %.1f ms (graphics lock wait %.1f ms) from %08llX\n",
+                     CurrentThread()->tid, s->name.c_str(), double(t1 - t0) / 1e6,
+                     double(t_locked - t0) / 1e6, ret);
+    }
+    if (trace) TraceF("[%04X]   -> %llX\n", CurrentThread()->tid, (unsigned long long)r);
   }
-  if (t0) {
-    const uint64_t t1 = platform::MonotonicNs();
-    if (double(t1 - t0) / 1e6 > slow_ms)
-      std::fprintf(stderr, "slow: thread %04X %s %.1f ms (graphics lock wait %.1f ms) from %08llX\n",
-                   CurrentThread()->tid, s->name.c_str(), double(t1 - t0) / 1e6,
-                   double(t_locked - t0) / 1e6, ret);
-  }
-  if (trace) TraceF("[%04X]   -> %llX\n", CurrentThread()->tid, (unsigned long long)r);
   if (x64) {
     c.rax = r;
     c.rsp += 8;  // the caller pops its own arguments

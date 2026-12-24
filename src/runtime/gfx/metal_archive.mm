@@ -60,6 +60,15 @@ const char* Text(NSError* e) { return e ? e.localizedDescription.UTF8String : "n
 
 std::string KeysPath(const std::string& shard) { return shard.substr(0, shard.size() - 4) + ".keys"; }
 
+// The keys of shard `n` (its file `path`) added to `listed`.
+void ReadKeys(const std::string& path, int n, std::unordered_map<uint64_t, int>* listed) {
+  if (FILE* f = std::fopen(KeysPath(path).c_str(), "rb")) {
+    uint64_t k;
+    while (std::fread(&k, 8, 1, f) == 1) listed->emplace(k, n);
+    std::fclose(f);
+  }
+}
+
 }  // namespace
 
 std::string PipelineArchive::DefaultScope(id<MTLDevice> dev) {
@@ -248,6 +257,33 @@ void PipelineArchive::Load() {
         it = access(it->second.c_str(), F_OK) == 0 ? std::next(it) : mine.erase(it);
     }
 
+    if (o_.lazy && !mine.empty()) {
+      std::unordered_map<uint64_t, int> listed;
+      uint64_t bytes = 0;
+      for (const auto& [n, path] : mine) {
+        bytes += FileSize(path);
+        ReadKeys(path, n, &listed);
+      }
+      std::fprintf(stderr, "gfx: pipeline archive: %zu shards (%.1f MB, %zu pipelines) left closed\n",
+                   mine.size(), double(bytes) / 1048576.0, listed.size());
+      {
+        std::lock_guard<std::mutex> l(mu_);
+        waiting_ = mine;
+        listed_ = std::move(listed);
+        loaded_ = true;
+        lazy_ = true;
+      }
+      loaded_cv_.notify_all();
+      return;
+    }
+    OpenShards(mine);
+  }
+}
+
+// The shards `mine` (number -> path) opened, to be looked in from now on.
+void PipelineArchive::OpenShards(const std::map<int, std::string>& mine) {
+  @autoreleasepool {
+    const bool writer = writer_.load();
     const uint64_t t0 = NowNs();
     NSMutableArray<id<MTLBinaryArchive>>* loaded = [NSMutableArray array];
     std::vector<int> numbers;
@@ -267,11 +303,7 @@ void PipelineArchive::Load() {
       [loaded addObject:a];
       numbers.push_back(n);
       bytes += FileSize(path);
-      if (FILE* f = std::fopen(KeysPath(path).c_str(), "rb")) {
-        uint64_t k;
-        while (std::fread(&k, 8, 1, f) == 1) listed.emplace(k, n);
-        std::fclose(f);
-      }
+      ReadKeys(path, n, &listed);
     }
     if (loaded.count)
       std::fprintf(stderr, "gfx: pipeline archive: %zu shards (%.1f MB, %zu pipelines) loaded in %.0f ms\n",
@@ -421,7 +453,23 @@ id<MTLRenderPipelineState> PipelineArchive::Build(MTLRenderPipelineDescriptor* p
       }
     }
   }
-  if (!p) p = [dev_ newRenderPipelineStateWithDescriptor:pd error:error];
+  if (!p) {
+    int closed = -1;  // the closed shard that has it
+    if (lazy_.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> l(mu_);
+      auto it = listed_.find(key);
+      if (it != listed_.end()) closed = it->second;
+    }
+    const uint64_t t0 = closed >= 0 ? NowNs() : 0;
+    p = [dev_ newRenderPipelineStateWithDescriptor:pd error:error];
+    if (closed >= 0) {
+      const uint64_t ns = NowNs() - t0;
+      if (!p) return p;
+      Used(closed);
+      MadeWithoutShard(ns);
+      return p;  // saved already
+    }
+  }
   // Kept to be saved: not when closing or saving has stopped, nor by a
   // process that only looks.
   if (!p || closing_.load() || stopped_.load() || (loaded && !writer_.load())) return p;
@@ -447,6 +495,26 @@ id<MTLRenderPipelineState> PipelineArchive::Build(MTLRenderPipelineDescriptor* p
     SaveLater();
   }
   return p;
+}
+
+void PipelineArchive::MadeWithoutShard(uint64_t ns) {
+  const uint64_t made = lazy_made_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (double(ns) < o_.cold_ms * 1e6) return;
+  const uint64_t slow = lazy_slow_.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (slow < kColdBuilds || slow * 4 < made || closing_.load() || !lazy_.exchange(false)) return;
+  auto self = shared_from_this();
+  dispatch_async(q_, ^{
+    std::lock_guard<std::mutex> save_lock(self->save_mu_);
+    if (self->closing_.load()) return;
+    std::map<int, std::string> mine;
+    {
+      std::lock_guard<std::mutex> l(self->mu_);
+      mine.swap(self->waiting_);
+    }
+    std::fprintf(stderr, "gfx: pipeline archive: %llu of %llu pipelines had to be compiled again: opened after all\n",
+                 (unsigned long long)slow, (unsigned long long)made);
+    self->OpenShards(mine);
+  });
 }
 
 // A save once no new pipeline has come for save_idle_s (one timer at a
@@ -673,6 +741,7 @@ PipelineArchive::Stats PipelineArchive::TakeStats() {
   s.saves = saves_.load(std::memory_order_relaxed);
   std::lock_guard<std::mutex> l(mu_);
   s.shards = shards_ ? size_t(shards_.count) : 0;
+  s.closed = waiting_.size();
   return s;
 }
 

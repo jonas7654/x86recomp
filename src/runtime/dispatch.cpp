@@ -11,6 +11,9 @@
 #include <signal.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#if TARGET_OS_TV
+#include "tvos_compact_dispatch.h"
+#endif
 #endif
 #include <unistd.h>
 
@@ -31,6 +34,7 @@
 #include "runtime/log.h"
 #include "runtime/platform.h"
 #include "runtime/runtime.h"
+#include "runtime/watchdog.h"
 
 namespace recomp {
 
@@ -43,19 +47,39 @@ namespace {
 struct CodeRange {
   uint64_t lo = 0, size = 0;
   std::vector<GuestFn> table;  // by va - lo
+#if defined(TARGET_OS_TV) && TARGET_OS_TV
+  CompactDispatch<GuestFn> compact;
+#endif
+  GuestFn Lookup(uint64_t offset) const {
+#if defined(TARGET_OS_TV) && TARGET_OS_TV
+    if (compact.size) return compact.Lookup(offset);
+#endif
+    return table[offset];
+  }
 };
 CodeRange g_exe;
 std::vector<CodeRange> g_dlls;
 const LiftedFn* g_lifted = nullptr;
 uint32_t g_lifted_count = 0;
+NearTable* g_near_to = nullptr;  // the program's (lifted.h)
 
-CodeRange TextOf(const PeImage& img) {
+CodeRange TextOf(const PeImage& img, [[maybe_unused]] bool executable = false) {
   CodeRange r;
   for (const auto& s : img.sections)
     if (s.name == ".text") {
       r.lo = s.va;
       r.size = s.vsize;
     }
+#if defined(TARGET_OS_TV) && TARGET_OS_TV
+  const char* mode = std::getenv("GTAIV_COMPACT_DISPATCH");
+  if (executable && mode && mode[0] == '1' && !mode[1] && r.size && r.size <= UINT32_MAX) {
+    r.compact.Build(r.lo, uint32_t(r.size), g_lifted, g_lifted_count);
+    WarnF("a15: compact dispatch enabled\n");
+    WarnF("a15: dispatch payload=%zu dense=%llu fallback=%zu\n", r.compact.Payload(),
+          (unsigned long long)(r.size * sizeof(GuestFn)), r.compact.extra.size());
+    return r;
+  }
+#endif
   r.table.assign(r.size, nullptr);
   for (uint32_t i = 0; i < g_lifted_count; i++) {
     const LiftedFn& f = g_lifted[i];
@@ -240,7 +264,7 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
     return;  // filled: retry the faulting instruction
   platform::FaultContext fc = platform::ReadFaultContext(uc);
   if (guest32 && CurrentThread() &&
-      t_fault_depth < kMaxFaultDepth && hle::t_hle_depth == 0) {
+      t_fault_depth < kMaxFaultDepth && hle::t_hle_depth == 0 && t_inside.depth == 0) {
     ++t_fault_depth;
     bool cont;
     if constexpr (platform::kThrowThroughSignalFrames) {
@@ -349,7 +373,8 @@ void InstallFaultHandler() {
 }
 }  // namespace
 
-void RegisterLiftedFunctions(const LiftedFn* fns, uint32_t count) {
+void RegisterLiftedFunctions(const LiftedFn* fns, uint32_t count, NearTable* near_table) {
+  g_near_to = near_table;
   g_lifted = fns;
   g_lifted_count = count;
 }
@@ -359,7 +384,21 @@ void InitDispatch() {
     FatalF("no lifted code registered (recomp_add_lifted compiles "
            "runtime/lifted_table.cpp into it)");
   InstallFaultHandler();
-  g_exe = TextOf(g_proc->img);
+  hle::PrepareThunks();
+  g_exe = TextOf(g_proc->img, true);
+  if (const char* e = std::getenv("RECOMP_NEAR_DISPATCH"); g_near_to && e && *e >= '1' && !g_proc->x64) {
+    static std::vector<GuestFn> near_fns;
+    near_fns.assign((g_exe.size + 15) / 16, nullptr);
+    size_t n = 0;
+    for (uint32_t i = 0; i < g_lifted_count; i++) {
+      const uint64_t off = g_lifted[i].va - g_exe.lo;
+      if (off < g_exe.size && !(off & 15)) near_fns[off >> 4] = g_lifted[i].fn, n++;
+    }
+    g_near_to->fn = near_fns.data();
+    g_near_to->lo = uint32_t(g_exe.lo);
+    g_near_to->count = uint32_t(near_fns.size());
+    WarnF("near dispatch: %zu of %u functions found where the call is\n", n, g_lifted_count);
+  }
   for (const Module& m : g_proc->modules) {
     CodeRange& r = g_dlls.emplace_back(TextOf(m.img));
     // A DLL lifted at another base, or not at all, has no functions here.
@@ -385,7 +424,7 @@ void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
       FatalF("indirect branch to %08llX from %08llX: not code", (unsigned long long)target,
              (unsigned long long)va);
   }
-  if (GuestFn fn = r->table[target - r->lo]) {
+  if (GuestFn fn = r->Lookup(target - r->lo)) {
     fn(c);
     return;
   }
@@ -394,7 +433,7 @@ void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
          (unsigned long long)target, (unsigned long long)va);
 }
 
-void Dispatch(Ctx& c, uint32_t target, uint32_t va) {
+void DispatchFar(Ctx& c, uint32_t target, uint32_t va) {
   const CodeRange* r = &g_exe;
   if (target - r->lo >= r->size) {
     if (target - kThunkBase < kThunkRegionSize) {
@@ -406,7 +445,7 @@ void Dispatch(Ctx& c, uint32_t target, uint32_t va) {
       if (target - d.lo < d.size) r = &d;
     if (!r) FatalF("indirect branch to %08X from %08X: not code", target, va);
   }
-  if (GuestFn fn = r->table[target - r->lo]) {
+  if (GuestFn fn = r->Lookup(target - r->lo)) {
     fn(c);
     return;
   }
@@ -422,7 +461,7 @@ void Resume(Ctx& c, GuestResume r) {
       if (g_proc->x64)
         Dispatch(c, uint64_t(r.target), uint64_t(r.from));
       else
-        Dispatch(c, uint32_t(r.target), uint32_t(r.from));
+        DispatchFar(c, uint32_t(r.target), uint32_t(r.from));
       return;
     } catch (const GuestResume& again) {
       if (again.ebp != r.ebp) throw;

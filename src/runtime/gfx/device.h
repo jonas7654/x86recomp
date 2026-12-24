@@ -420,6 +420,9 @@ struct VertexStream {
   uint64_t buffer = 0;
   uint32_t buffer_offset = 0;
   bool dynamic = false;
+  // Of a draw with ShaderDraw::instances: 0 an element a vertex, else one
+  // every `step` instances.
+  uint32_t step = 0;
 };
 
 // A Direct3D 9 draw with shaders. Vertex v of a stream is at data +
@@ -445,6 +448,10 @@ struct ShaderDraw {
   // Drawn once per instance (instancing); streams of stride 0 then hold
   // the instance's data.
   bool instanced = false;
+  // More than 1 only for a device that takes them (DrawsInstances): all
+  // the instances in this one call, their streams with a `step` and their
+  // own stride, every element inside its stream's size.
+  uint32_t instances = 1;
   // Constant registers: float c (vs 256, ps 224), int i (16 x 4), bool b
   // (16).
   const float (*vs_float)[4] = nullptr;
@@ -860,6 +867,15 @@ class Device {
   // Places whose forward draws trace no lamp ray
   // (gfx::SetRtPlainPlaces).
   virtual void SetRtPlainPlaces(const float* places, size_t count) { (void)places, (void)count; }
+
+  // Whether the device wants to know what pixel shaders' texkills test
+  // (hlsl::TranslateOptions::kill_plan, and vertex shaders' moved lanes):
+  // it then draws without them what surely drops no pixel.
+  virtual bool WantsKillPlans() const { return false; }
+
+  // Whether DrawShader takes all of a draw's instances at once
+  // (ShaderDraw::instances); else it is called once for each.
+  virtual bool DrawsInstances() const { return false; }
 };
 
 // Whether the device made last traces shadows (RayShadow): ray tracing on,

@@ -44,6 +44,7 @@
 #include "runtime/hle/input_state.h"
 #include "runtime/hle/kernel32_state.h"
 #include "runtime/hle/present.h"
+#include "runtime/hle/pump_interval.h"
 #include "runtime/hle/user32_window.h"
 #include "runtime/hle/win32.h"
 #include "runtime/log.h"
@@ -2152,11 +2153,26 @@ HLE("user32.dll", BringWindowToTop, 1) {
 
 // ---- messages ----------------------------------------------------------------------
 
+// PumpHostEvents for PeekMessage, not more often than <ID>_PEEK_PUMP_MIN_MS
+// (pump_interval.h).
+static void PumpForPeek() {
+  static const uint64_t min_ns = [] {
+    const uint64_t ns = pump::ParseMinNs(Env("PEEK_PUMP_MIN_MS"));
+    if (ns) WarnF("user32: PeekMessage runs the host's events at most every %.1f ms\n", double(ns) / 1e6);
+    return ns;
+  }();
+  if (!min_ns || !g_sdl_up || !OnMainThread()) return PumpHostEvents();
+  static pump::Interval interval(min_ns);  // the main thread's
+  if (!interval.Due(SDL_GetTicksNS())) return;
+  PumpHostEvents();
+  interval.Ran(SDL_GetTicksNS());
+}
+
 HLE("user32.dll", PeekMessageA, 5) {
   uint32_t msg_va = Arg(c, 0), hwnd = Arg(c, 1), lo = Arg(c, 2), hi = Arg(c, 3),
            flags = Arg(c, 4);
   hle::g_peek_messages.fetch_add(1, std::memory_order_relaxed);
-  PumpHostEvents();
+  PumpForPeek();
   Msg m;
   if (!TakeMessage(hwnd, lo, hi, flags & 1 /* PM_REMOVE */, &m)) return 0;
   PutMsg(msg_va, m);

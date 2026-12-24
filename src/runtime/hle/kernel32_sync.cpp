@@ -16,7 +16,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -62,17 +67,21 @@ struct Waitable : KObject {
 struct EventObject : Waitable {
   EventObject(bool manual, bool initial)
       : Waitable(Type::Event), manual_reset(manual), signalled(initial) {}
-  bool Signalled(uint32_t tid) const override { return signalled || pulsed.count(tid); }
+  bool Signalled(uint32_t tid) const override {
+    if (signalled) return true;
+    if (pulsed.empty()) return false;
+    return std::find(pulsed.begin(), pulsed.end(), tid) != pulsed.end();
+  }
   void Acquire(uint32_t tid) override {
-    if (pulsed.erase(tid)) return;
+    if (!pulsed.empty() && std::erase(pulsed, tid)) return;
     if (!manual_reset) signalled = false;
   }
   void Waiting(uint32_t tid, bool on) override {
     if (on) {
-      waiters.insert(tid);
+      if (std::find(waiters.begin(), waiters.end(), tid) == waiters.end()) waiters.push_back(tid);
     } else {
-      waiters.erase(tid);
-      pulsed.erase(tid);
+      std::erase(waiters, tid);
+      if (!pulsed.empty()) std::erase(pulsed, tid);
     }
   }
   // PulseEvent: satisfies the threads waiting now (one of them if
@@ -81,12 +90,12 @@ struct EventObject : Waitable {
     signalled = false;
     if (manual_reset)
       pulsed = waiters;
-    else if (!waiters.empty())
-      pulsed.insert(*waiters.begin());
+    else if (!waiters.empty() && std::find(pulsed.begin(), pulsed.end(), waiters.front()) == pulsed.end())
+      pulsed.push_back(waiters.front());
   }
   bool manual_reset;
   bool signalled;
-  std::set<uint32_t> waiters, pulsed;  // threads waiting; those a pulse released
+  std::vector<uint32_t> waiters, pulsed;  // threads waiting; those a pulse released
   // MarkEventOrdered: when a wait-any finds several such events set, it
   // takes the one set first (see WaitObjects).
   bool ordered = false;
@@ -133,76 +142,140 @@ std::map<uint32_t, std::shared_ptr<ThreadObject>> g_thread_objs;  // by tid
 constexpr uint32_t kWaitObject0 = 0, kWaitTimeout = 0x102,
                    kWaitFailed = 0xFFFFFFFF, kInfinite = 0xFFFFFFFF;
 
+inline bool IsWaitableType(KObject::Type t) {
+  return t == KObject::Type::Event || t == KObject::Type::Mutex ||
+         t == KObject::Type::Semaphore || t == KObject::Type::Thread;
+}
+
+inline std::shared_ptr<EventObject> AsEvent(uint32_t h) {
+  auto o = GetHandle(h);
+  return o && o->type == KObject::Type::Event ? std::static_pointer_cast<EventObject>(std::move(o)) : nullptr;
+}
+
+inline std::shared_ptr<MutexObject> AsMutex(uint32_t h) {
+  auto o = GetHandle(h);
+  return o && o->type == KObject::Type::Mutex ? std::static_pointer_cast<MutexObject>(std::move(o)) : nullptr;
+}
+
+inline std::shared_ptr<SemaphoreObject> AsSemaphore(uint32_t h) {
+  auto o = GetHandle(h);
+  return o && o->type == KObject::Type::Semaphore ? std::static_pointer_cast<SemaphoreObject>(std::move(o)) : nullptr;
+}
+
 std::shared_ptr<Waitable> AsWaitable(uint32_t h) {
   if (h == 0xFFFFFFFE) {  // GetCurrentThread() pseudo handle
     std::lock_guard<std::mutex> l(g_wait_mu);
     auto it = g_thread_objs.find(CurrentThread()->tid);
     return it == g_thread_objs.end() ? nullptr : it->second;
   }
-  return std::dynamic_pointer_cast<Waitable>(GetHandle(h));
+  auto o = GetHandle(h);
+  return o && IsWaitableType(o->type) ? std::static_pointer_cast<Waitable>(std::move(o)) : nullptr;
 }
 
-// Waits for one (wait_all=false) or all of `objs`. Returns WAIT_OBJECT_0+i
-// or WAIT_TIMEOUT.
-uint32_t WaitObjects(const std::vector<std::shared_ptr<Waitable>>& objs,
-                     bool wait_all, uint32_t timeout_ms) {
-  uint32_t tid = CurrentThread()->tid;
-  auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(timeout_ms);
+// Fast single-object wait: checks signalled and timeout_ms == 0 before any
+// waiter registration, sleeper push/erase, or steady_clock syscall.
+uint32_t WaitSingle(Waitable* obj, uint32_t timeout_ms) {
+  const uint32_t tid = CurrentThread()->tid;
   std::unique_lock<std::mutex> l(g_wait_mu);
-  // Registered as a waiter for the whole wait (PulseEvent), under the lock.
+  if (obj->Signalled(tid)) {
+    obj->Acquire(tid);
+    return kWaitObject0;
+  }
+  if (timeout_ms == 0) return kWaitTimeout;
+  const auto deadline = timeout_ms == kInfinite
+                            ? std::chrono::steady_clock::time_point{}
+                            : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   Sleeper* me = &t_sleeper;
   struct Registration {
-    const std::vector<std::shared_ptr<Waitable>>& objs;
+    Waitable* obj;
     uint32_t tid;
     Sleeper* me;
     ~Registration() {
-      for (const auto& o : objs) {
-        o->Waiting(tid, false);
-        std::erase(o->sleepers, me);
-      }
+      obj->Waiting(tid, false);
+      std::erase(obj->sleepers, me);
     }
-  } reg{objs, tid, me};
-  for (const auto& o : objs) {
-    o->Waiting(tid, true);
-    o->sleepers.push_back(me);
-  }
+  } reg{obj, tid, me};
+  obj->Waiting(tid, true);
+  obj->sleepers.push_back(me);
   for (;;) {
-    if (wait_all) {
-      bool all = true;
-      for (const auto& o : objs) all = all && o->Signalled(tid);
-      if (all) {
-        for (const auto& o : objs) o->Acquire(tid);
-        return kWaitObject0;
-      }
-    } else {
-      for (size_t i = 0; i < objs.size(); i++)
-        if (objs[i]->Signalled(tid)) {
-          // Windows takes the lowest index. Ordered events (DirectSound
-          // position notifications) set together are taken in the order
-          // they were set instead: on Windows they come one at a time, as
-          // the play cursor passes each, and a game refills the part of
-          // its ring each one names in the order it gets them; lowest
-          // index first, a ring's wrap (the last and the first set at
-          // once) had it write its parts out of order (heard as clicks).
-          if (const auto* e = dynamic_cast<const EventObject*>(objs[i].get()); e && e->ordered) {
-            for (size_t j = i + 1; j < objs.size(); j++) {
-              const auto* f = dynamic_cast<const EventObject*>(objs[j].get());
-              if (f && f->ordered && f->Signalled(tid) &&
-                  f->set_seq < static_cast<const EventObject*>(objs[i].get())->set_seq)
-                i = j;
-            }
-          }
-          objs[i]->Acquire(tid);
-          return kWaitObject0 + uint32_t(i);
-        }
-    }
-    if (timeout_ms == 0) return kWaitTimeout;
     if (timeout_ms == kInfinite) {
       me->cv.wait(l);
     } else if (me->cv.wait_until(l, deadline) == std::cv_status::timeout) {
       return kWaitTimeout;  // deadline passed: no re-check
     }
+    if (obj->Signalled(tid)) {
+      obj->Acquire(tid);
+      return kWaitObject0;
+    }
+  }
+}
+
+// Waits for one (wait_all=false) or all of `objs`. Returns WAIT_OBJECT_0+i
+// or WAIT_TIMEOUT.
+uint32_t WaitObjects(const std::shared_ptr<Waitable>* objs, size_t count,
+                     bool wait_all, uint32_t timeout_ms) {
+  if (count == 1) return WaitSingle(objs[0].get(), timeout_ms);
+  const uint32_t tid = CurrentThread()->tid;
+  std::unique_lock<std::mutex> l(g_wait_mu);
+  auto try_acquire = [&]() -> uint32_t {
+    if (wait_all) {
+      for (size_t i = 0; i < count; i++)
+        if (!objs[i]->Signalled(tid)) return kWaitTimeout;
+      for (size_t i = 0; i < count; i++) objs[i]->Acquire(tid);
+      return kWaitObject0;
+    }
+    for (size_t i = 0; i < count; i++)
+      if (objs[i]->Signalled(tid)) {
+        // Windows takes the lowest index. Ordered events (DirectSound
+        // position notifications) set together are taken in the order
+        // they were set instead.
+        if (objs[i]->type == KObject::Type::Event &&
+            static_cast<const EventObject*>(objs[i].get())->ordered) {
+          for (size_t j = i + 1; j < count; j++) {
+            if (objs[j]->type != KObject::Type::Event) continue;
+            const auto* f = static_cast<const EventObject*>(objs[j].get());
+            if (f->ordered && f->Signalled(tid) &&
+                f->set_seq < static_cast<const EventObject*>(objs[i].get())->set_seq)
+              i = j;
+          }
+        }
+        objs[i]->Acquire(tid);
+        return kWaitObject0 + uint32_t(i);
+      }
+    return kWaitTimeout;
+  };
+  const uint32_t immediate = try_acquire();
+  if (immediate != kWaitTimeout || timeout_ms == 0) return immediate;
+
+  const auto deadline = timeout_ms == kInfinite
+                            ? std::chrono::steady_clock::time_point{}
+                            : std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  // Registered as a waiter for the whole wait (PulseEvent), under the lock.
+  Sleeper* me = &t_sleeper;
+  struct Registration {
+    const std::shared_ptr<Waitable>* objs;
+    size_t count;
+    uint32_t tid;
+    Sleeper* me;
+    ~Registration() {
+      for (size_t i = 0; i < count; i++) {
+        objs[i]->Waiting(tid, false);
+        std::erase(objs[i]->sleepers, me);
+      }
+    }
+  } reg{objs, count, tid, me};
+  for (size_t i = 0; i < count; i++) {
+    objs[i]->Waiting(tid, true);
+    objs[i]->sleepers.push_back(me);
+  }
+  for (;;) {
+    if (timeout_ms == kInfinite) {
+      me->cv.wait(l);
+    } else if (me->cv.wait_until(l, deadline) == std::cv_status::timeout) {
+      return kWaitTimeout;  // deadline passed: no re-check
+    }
+    const uint32_t r = try_acquire();
+    if (r != kWaitTimeout) return r;
   }
 }
 
@@ -215,7 +288,7 @@ void SignalChanged(const Waitable& o) {
 }  // namespace
 
 bool SignalEventHandle(uint32_t h, bool pulse) {
-  auto e = std::dynamic_pointer_cast<EventObject>(GetHandle(h));
+  auto e = AsEvent(h);
   if (!e) return false;
   {
     std::lock_guard<std::mutex> l(g_wait_mu);
@@ -231,7 +304,7 @@ bool SignalEventHandle(uint32_t h, bool pulse) {
 }
 
 bool MarkEventOrdered(uint32_t h) {
-  auto e = std::dynamic_pointer_cast<EventObject>(GetHandle(h));
+  auto e = AsEvent(h);
   if (!e) return false;
   std::lock_guard<std::mutex> l(g_wait_mu);
   e->ordered = true;
@@ -243,7 +316,7 @@ uint32_t NewEventHandle(bool manual_reset, bool initial) {
 }
 
 bool ResetEventHandle(uint32_t h) {
-  auto e = std::dynamic_pointer_cast<EventObject>(GetHandle(h));
+  auto e = AsEvent(h);
   if (!e) return false;
   std::lock_guard<std::mutex> l(g_wait_mu);
   e->signalled = false;
@@ -310,11 +383,7 @@ HLE64("kernel32.dll", PulseEvent, 1) {
 
 HLE64("kernel32.dll", ResetEvent, 1) {
   GuestSyncPoint sync;
-  auto e = std::dynamic_pointer_cast<EventObject>(GetHandle(Arg(c, 0)));
-  if (!e) return 0;
-  std::lock_guard<std::mutex> l(g_wait_mu);
-  e->signalled = false;
-  return 1;
+  return ResetEventHandle(uint32_t(Arg(c, 0))) ? 1 : 0;
 }
 
 // ---- mutexes ----------------------------------------------------------------
@@ -352,7 +421,7 @@ HLE("kernel32.dll", OpenEventA, 3) { return OpenNamed(Arg(c, 2), KObject::Type::
 
 HLE("kernel32.dll", ReleaseMutex, 1) {
   GuestSyncPoint sync;
-  auto m = std::dynamic_pointer_cast<MutexObject>(GetHandle(Arg(c, 0)));
+  auto m = AsMutex(uint32_t(Arg(c, 0)));
   if (!m) return 0;
   {
     std::lock_guard<std::mutex> l(g_wait_mu);
@@ -380,7 +449,7 @@ HLE64("kernel32.dll", CreateSemaphoreW, 4) { return CreateSemaphore(c, true); }
 
 HLE64("kernel32.dll", ReleaseSemaphore, 3) {
   GuestSyncPoint sync;
-  auto s = std::dynamic_pointer_cast<SemaphoreObject>(GetHandle(uint32_t(Arg(c, 0))));
+  auto s = AsSemaphore(uint32_t(Arg(c, 0)));
   int32_t n = int32_t(Arg(c, 1));
   if (!s) {
     SetLastError(kErrorInvalidHandle);
@@ -402,7 +471,18 @@ HLE64("kernel32.dll", ReleaseSemaphore, 3) {
 // ---- waits ------------------------------------------------------------------
 // Alertable waits (the Ex forms) are never alerted: no APCs are queued.
 
-uint64_t WaitOne(const Ctx& c) {
+#if defined(TARGET_OS_TV) && TARGET_OS_TV
+// Zero timeout never unlocks between registration and deregistration.
+// A concurrent PulseEvent therefore cannot observe that registration.
+uint32_t PollSingle(Waitable& object, uint32_t tid) {
+  std::lock_guard<std::mutex> lock(g_wait_mu);
+  if (!object.Signalled(tid)) return kWaitTimeout;
+  object.Acquire(tid);
+  return kWaitObject0;
+}
+#endif
+
+uint64_t WaitOne(const Ctx& c, [[maybe_unused]] bool ordinary = false) {
   GuestSyncPoint sync;
   WaitLog log(c, "WaitForSingleObject", Arg(c, 0));
   if (perf::On() && Arg(c, 1) == 0) perf::CountPoll(perf::Poll::kZeroWait, Caller(c));
@@ -411,9 +491,20 @@ uint64_t WaitOne(const Ctx& c) {
     SetLastError(kErrorInvalidHandle);
     return kWaitFailed;
   }
-  return WaitObjects({w}, false, uint32_t(Arg(c, 1)));
+#if defined(TARGET_OS_TV) && TARGET_OS_TV
+  if (ordinary && Arg(c, 1) == 0) {
+    static const bool enabled = [] {
+      const char* e = std::getenv("GTAIV_ZERO_WAIT");
+      if (!e || *e != '1' || e[1]) return false;
+      WarnF("a15: zero wait enabled\n");
+      return true;
+    }();
+    if (enabled) return PollSingle(*w, CurrentThread()->tid);
+  }
+#endif
+  return WaitSingle(w.get(), uint32_t(Arg(c, 1)));
 }
-HLE64("kernel32.dll", WaitForSingleObject, 2) { return WaitOne(c); }
+HLE64("kernel32.dll", WaitForSingleObject, 2) { return WaitOne(c, true); }
 HLE64("kernel32.dll", WaitForSingleObjectEx, 3) { return WaitOne(c); }
 
 HLE64("kernel32.dll", WaitForMultipleObjects, 4) {
@@ -423,16 +514,29 @@ HLE64("kernel32.dll", WaitForMultipleObjects, 4) {
   uint32_t n = uint32_t(Arg(c, 0));
   gaddr arr = Arg(c, 1);
   const uint32_t ptr = g_proc->x64 ? 8 : 4;  // HANDLE[]
+  if (n <= 64) {
+    std::shared_ptr<Waitable> stack_objs[64];
+    for (uint32_t i = 0; i < n; i++) {
+      auto w = AsWaitable(uint32_t(RdPtr(arr + ptr * i)));
+      if (!w) {
+        SetLastError(kErrorInvalidHandle);
+        return kWaitFailed;
+      }
+      stack_objs[i] = std::move(w);
+    }
+    return WaitObjects(stack_objs, n, Arg(c, 2) != 0, uint32_t(Arg(c, 3)));
+  }
   std::vector<std::shared_ptr<Waitable>> objs;
+  objs.reserve(n);
   for (uint32_t i = 0; i < n; i++) {
     auto w = AsWaitable(uint32_t(RdPtr(arr + ptr * i)));
     if (!w) {
       SetLastError(kErrorInvalidHandle);
       return kWaitFailed;
     }
-    objs.push_back(w);
+    objs.push_back(std::move(w));
   }
-  return WaitObjects(objs, Arg(c, 2) != 0, Arg(c, 3));
+  return WaitObjects(objs.data(), objs.size(), Arg(c, 2) != 0, uint32_t(Arg(c, 3)));
 }
 
 // ---- slim reader/writer locks and condition variables ------------------------
@@ -604,9 +708,10 @@ uint32_t NewThread(uint64_t stack, gaddr entry, uint64_t param, bool suspended, 
 }
 
 bool JoinThread(uint32_t h, uint32_t* exit_code) {
-  auto to = std::dynamic_pointer_cast<ThreadObject>(GetHandle(h));
-  if (!to) return false;
-  WaitObjects({to}, false, kInfinite);
+  auto o = GetHandle(h);
+  if (!o || o->type != KObject::Type::Thread) return false;
+  auto to = std::static_pointer_cast<ThreadObject>(std::move(o));
+  WaitSingle(to.get(), kInfinite);
   std::lock_guard<std::mutex> l(g_wait_mu);
   *exit_code = to->exit_code;
   return true;

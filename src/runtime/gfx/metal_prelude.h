@@ -5,12 +5,28 @@
 // (tools/shader_check), so it compiles exactly what the backend does.
 
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <cstdlib>
 
 #include "runtime/gfx/reversed_z.h"
 #include "runtime/hlsl/hlsl.h"
 
 namespace recomp::gfx {
+
+// RECOMP_DEPTH_READ_FMA=1: R_DEPTH_TEX in pixel shaders as one multiply-add,
+// v * s + (1 - s) / 2 with s the sampler's scale (r_dscale: 1, or -1 where it
+// reads a reversed depth texture), in place of a test and a choice: the same
+// value (v, or 1 - v, each rounded once) for less work at every texture read
+// of every pixel. A different prelude, so its shaders are cached apart
+// (CacheGeneration).
+inline bool MetalDepthReadFma() {
+  static const bool on = [] {
+    const char* e = std::getenv("RECOMP_DEPTH_READ_FMA");
+    return e && *e == '1' && !e[1];
+  }();
+  return on;
+}
 
 inline std::string MetalShaderPrelude(hlsl::Stage stage) {
   std::string p;
@@ -131,6 +147,15 @@ void r_color0(inout vec4 c) {
   if (!pass) discard;
 }
 )";
+    if (MetalDepthReadFma()) {
+      const auto swap = [&p](const std::string& from, const std::string& to) {
+        if (const size_t at = p.find(from); at != std::string::npos) p.replace(at, from.size(), to);
+      };
+      swap("vec4 r_vscale; };", "vec4 r_vscale; vec4 r_dscale[4]; };");
+      swap("vec4 r_depth_tex(int n, vec4 v) { return (r_alpha.z & (1 << n)) != 0 ? vec4(1.0 - v.rgb, v.a) : v; }",
+           "vec4 r_depth_tex(int n, vec4 v) {\n  float s = r_dscale[n >> 2][n & 3];\n"
+           "  return vec4(fma(v.rgb, vec3(s), vec3(0.5 - 0.5 * s)), v.a);\n}");
+    }
   }
   return p;
 }
@@ -143,6 +168,39 @@ constexpr int kMetalCaptureRangeBuffer = 5;  // r_capture_range: int4 (first ver
 inline std::string MetalCaptureDefines() {
   return "#define R_CAPTURE_BINDING set = 0, binding = " + std::to_string(kMetalCaptureBuffer) +
          "\n#define R_CAPTURE_RANGE_BINDING set = 0, binding = " + std::to_string(kMetalCaptureRangeBuffer) + "\n";
+}
+
+// RECOMP_VERTEX_FETCH: the vertex prelude with a shader's `inputs` as Metal
+// vertex attributes (r_fetch(n): attribute n, as a vertex descriptor gives
+// it, which fills the components a format lacks with 0 and w 1, as
+// r_fetch does) in place of the vertex buffer pulled a word at a time.
+// Empty if the prelude's text is not as expected.
+// `clip` false: without the user clip distances, for draws with no clip
+// plane on (RECOMP_VERTEX_FETCH_NOCLIP). All six would be 1 there and clip
+// nothing, but the GPU stores them for every vertex and tests every
+// triangle against them.
+inline std::string MetalStageInPrelude(size_t inputs, bool clip = true) {
+  std::string p = MetalShaderPrelude(hlsl::Stage::Vertex);
+  if (!clip)
+    for (const char* cut : {"out float gl_ClipDistance[6];\n",
+                            "  for (int i = 0; i < 6; i++)\n"
+                            "    gl_ClipDistance[i] = (r_clip_mask.x & (1 << i)) != 0 ? dot(p, r_clip[i]) : 1.0;\n"}) {
+      const size_t at = p.find(cut);
+      if (at == std::string::npos) return {};
+      p.erase(at, std::strlen(cut));
+    }
+  const size_t a = p.find("layout(std430, set = 0, binding = 3) readonly buffer r_vertices");
+  const size_t b = p.find("// D3D9 puts pixel centres on integers");
+  if (a == std::string::npos || b == std::string::npos || b < a) return {};
+  std::string in;
+  for (size_t i = 0; i < inputs; i++)
+    in += "layout(location = " + std::to_string(i) + ") in vec4 r_vfin" + std::to_string(i) + ";\n";
+  in += "vec4 r_fetch(int slot) {\n  switch (slot) {\n";
+  for (size_t i = 0; i < inputs; i++)
+    in += "    case " + std::to_string(i) + ": return r_vfin" + std::to_string(i) + ";\n";
+  in += "  }\n  return vec4(0.0, 0.0, 0.0, 1.0);\n}\n";
+  p.replace(a, b - a, in);
+  return p;
 }
 
 // The lean variants (a pixel shader without the alpha test): the MSL of a

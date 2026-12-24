@@ -19,6 +19,7 @@
 // - Compare results go to C0/C2/C3 of the status word (for fnstsw+sahf);
 //   the FCOMI family returns EFLAGS bits instead.
 
+#include <atomic>
 #include <bit>
 #include <cfloat>
 #include <cmath>
@@ -68,6 +69,9 @@ struct State {
 // Test hook: true disables every integer fast path (arithmetic, stores,
 // trig), leaving SoftFloat, their reference.
 extern bool g_softfloat_only;
+// FPATAN's fixed-point path (x87.cpp, FastAtan): -1 until the first one asks
+// RECOMP_FAST_ATAN, then whether it is on. The results are the same.
+extern std::atomic<int8_t> g_fast_atan;
 
 enum class Op : uint8_t { Add, Mul, Sub, SubR, Div, DivR };
 // Sub: dst - src, SubR: src - dst, Div: dst / src, DivR: src / dst, where

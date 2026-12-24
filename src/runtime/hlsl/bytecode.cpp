@@ -98,7 +98,7 @@ std::string FloatBitsExpr(uint32_t bits) {
 class Translator {
  public:
   Translator(const uint32_t* t, size_t n, Program* out, const TranslateOptions& o)
-      : t_(t), n_(n), out_(out), coverage_(o.coverage), rt_call_(o.ray_reflection), rt_shadow_(o.ray_shadow) {}
+      : t_(t), n_(n), out_(out), coverage_(o.coverage), plan_kills_(o.kill_plan), rt_call_(o.ray_reflection), rt_shadow_(o.ray_shadow) {}
 
   void Run() {
     if (n_ < 2) Fail("shader too short");
@@ -115,6 +115,7 @@ class Translator {
     Decode();
     Declare();
     if (!pixel_) out_->position_matrix = PositionMatrix(&out_->position_note);
+    if (!pixel_) out_->position_lanes = PositionLanesOf();
     if (coverage_ && ins_.size() <= kCoverageInstructions) {
       if (pixel_) out_->pixel_alpha = PixelAlphaOf();
       else out_->moved_lanes = MovedLanes();
@@ -124,6 +125,7 @@ class Translator {
       if (out_->pixel_alpha.kills) out_->pixel_alpha.kill_reads_texel = KillReadsTexel();
     }
     out_->coverage_skipped = !coverage_;
+    if (pixel_ && plan_kills_) out_->kill_plan = KillPlanOf();
     Emit();
   }
 
@@ -363,6 +365,82 @@ class Translator {
         return -1;
       }
     return int(b);
+  }
+
+  // Program::position_lanes: followed through mov, add, mul and mad in a
+  // short shader without branches.
+  Program::PositionLanes PositionLanesOf() const {
+    struct Lane {
+      bool known = false;
+      uint8_t lane = 0;
+      float scale = 0.0f, offset = 0.0f;
+    };
+    using Row = std::array<Lane, 4>;
+    if (ins_.size() > 24) return {};
+    std::map<uint32_t, Row> temps;
+    Row pos{};
+    auto read = [&](const Param& p, int l) -> Lane {
+      const uint8_t c = uint8_t((p.swz >> (2 * l)) & 3);
+      Lane v;
+      if (p.rel || p.mod > 1) return v;
+      if (p.type == CONST) {
+        const auto it = defs_.find(p.num);
+        if (it == defs_.end()) return v;
+        v.known = true;
+        std::memcpy(&v.offset, &it->second[c], 4);
+      } else if (p.type == INPUT) {
+        const auto it = vs_inputs_.find(p.num);
+        if (it == vs_inputs_.end() || it->second.usage != kPosition || it->second.index != 0) return v;
+        v = {true, c, 1.0f, 0.0f};
+      } else if (p.type == TEMP) {
+        const auto it = temps.find(p.num);
+        if (it != temps.end()) v = it->second[c];
+      }
+      if (p.mod == 1) v.scale = -v.scale, v.offset = -v.offset;
+      return v;
+    };
+    auto sum = [](Lane a, const Lane& b) -> Lane {
+      if (!a.known || !b.known || (a.scale != 0.0f && b.scale != 0.0f && a.lane != b.lane)) return {};
+      if (a.scale == 0.0f) a.lane = b.lane;
+      a.scale += b.scale;
+      a.offset += b.offset;
+      return a;
+    };
+    auto product = [](const Lane& a, const Lane& b) -> Lane {
+      if (!a.known || !b.known || (a.scale != 0.0f && b.scale != 0.0f)) return {};
+      const Lane &f = a.scale == 0.0f ? a : b, &v = a.scale == 0.0f ? b : a;
+      return {true, v.lane, v.scale * f.offset, v.offset * f.offset};
+    };
+    for (const Ins& in : ins_) {
+      if (in.op == DCL || in.op == DEF || in.op == DEFI || in.op == DEFB) continue;
+      if (!in.has_dst) return {};  // (a branch, a loop, a call)
+      const std::vector<Param>& a = in.src;
+      const bool plain = !in.predicated && !(in.dst.mod & 1) && in.dst.shift == 0 && !in.dst.rel;
+      Row v{};
+      for (int l = 0; l < 4 && plain; l++) {
+        if (in.op == MOV && a.size() == 1) v[size_t(l)] = read(a[0], l);
+        else if (in.op == ADD && a.size() == 2) v[size_t(l)] = sum(read(a[0], l), read(a[1], l));
+        else if (in.op == MUL && a.size() == 2) v[size_t(l)] = product(read(a[0], l), read(a[1], l));
+        else if (in.op == MAD && a.size() == 3)
+          v[size_t(l)] = sum(product(read(a[0], l), read(a[1], l)), read(a[2], l));
+      }
+      const auto out = vs3_outputs_.find(in.dst.num);
+      const bool is_pos = major_ < 3 ? in.dst.type == RASTOUT && in.dst.num == 0
+                                     : in.dst.type == OUTPUT && out != vs3_outputs_.end() &&
+                                           out->second.usage == kPosition && out->second.index == 0;
+      Row* to = is_pos ? &pos : in.dst.type == TEMP ? &temps[in.dst.num] : nullptr;
+      if (!to) {
+        if (major_ >= 3 && in.dst.type == OUTPUT && in.dst.rel) return {};
+        continue;
+      }
+      for (int l = 0; l < 4; l++)
+        if (in.dst.mask & (1u << l)) (*to)[size_t(l)] = v[size_t(l)];
+    }
+    Program::PositionLanes r;
+    r.known = pos[0].known && pos[1].known && pos[2].known && pos[3].known;
+    for (size_t l = 0; l < 4 && r.known; l++)
+      r.lane[l] = pos[l].lane, r.scale[l] = pos[l].scale, r.offset[l] = pos[l].offset;
+    return r;
   }
 
   // ---- the pixel's alpha (Program::pixel_alpha)
@@ -813,6 +891,239 @@ class Translator {
     return kill;
   }
 
+  // ---- what the texkills test (Program::kill_plan)
+
+  // What a component of a temporary depends on: something not followed;
+  // the same at every pixel, as far as is known of it (registers, numbers,
+  // ranges); the pixel's position times a number; the position in a way that
+  // repeats (KillPlan::period).
+  struct Place {
+    enum Kind : uint8_t { kOther, kSame, kPosition, kRepeats } kind = kSame;
+    float scale = 1.0f;  // kPosition's number
+  };
+  using Places = std::array<Place, 4>;
+
+  KillPlan KillPlanOf() const {
+    KillPlan plan;
+    size_t last = 0;
+    for (size_t i = 0; i < ins_.size(); i++)
+      if (ins_[i].op == TEXKILL) last = i + 1;
+    if (!last || major_ < 2) return {};
+    std::map<uint32_t, Places> temps;
+    std::map<uint32_t, uint8_t> number_at;  // def register -> KillPlan::numbers
+    // Source `p` for the plan; false if it is not followed.
+    auto source = [&](const Param& p, KillPlan::Source* s) {
+      if (p.rel || p.num > 255 || (p.mod != 0 && p.mod != 1 && p.mod != 11 && p.mod != 12)) return false;
+      s->swizzle = uint8_t(p.swz);
+      s->absolute = p.mod == 11 || p.mod == 12;
+      s->negate = p.mod == 1 || p.mod == 12;
+      s->reg = uint8_t(p.num);
+      if (p.type == TEMP && p.num < 32) s->file = KillPlan::kTemp;
+      else if (p.type == MISCTYPE && p.num == 0) s->file = KillPlan::kPosition;
+      else if (p.type == CONST) {
+        auto def = defs_.find(p.num);
+        s->file = def == defs_.end() ? KillPlan::kRegister : KillPlan::kNumber;
+        if (def != defs_.end()) {
+          auto [n, fresh] = number_at.try_emplace(p.num, uint8_t(plan.numbers.size()));
+          if (fresh) {
+            std::array<float, 4> f;
+            std::memcpy(f.data(), &def->second[0], sizeof f);
+            plan.numbers.push_back(f);
+          }
+          s->reg = n->second;
+        }
+      } else if (p.type == INPUT) {
+        // A colour from the vertex shader (KillPlan::kVarying).
+        Semantic in{kColor, p.num};
+        if (major_ >= 3) {
+          auto it = ps3_inputs_.find(p.num);
+          if (it == ps3_inputs_.end()) return false;
+          in = it->second.first;
+        }
+        if (in.usage != kColor || in.index > 15) return false;
+        size_t n = 0;
+        while (n < plan.varyings.size() && plan.varyings[n].index != in.index) n++;
+        if (n == plan.varyings.size()) plan.varyings.push_back({uint8_t(in.index), 0});
+        s->file = KillPlan::kVarying;
+        s->reg = uint8_t(n);
+      } else {
+        return false;
+      }
+      return true;
+    };
+    auto place = [&](const KillPlan::Source& s, int l) {
+      Place r;
+      const int c = (s.swizzle >> (2 * l)) & 3;
+      if (s.file == KillPlan::kTemp) {
+        auto it = temps.find(s.reg);
+        if (it != temps.end()) r = it->second[size_t(c)];
+      } else if (s.file == KillPlan::kPosition && c < 2) {
+        r.kind = Place::kPosition;
+      }
+      if (r.kind == Place::kPosition) {
+        if (s.absolute) r.scale = std::fabs(r.scale);
+        if (s.negate) r.scale = -r.scale;
+      }
+      return r;
+    };
+    // The number a source gives lane l (kNumber only).
+    auto number = [&](const KillPlan::Source& s, int l) {
+      float f = plan.numbers[s.reg][size_t((s.swizzle >> (2 * l)) & 3)];
+      if (s.absolute) f = std::fabs(f);
+      return s.negate ? -f : f;
+    };
+    int depth = 0;
+    for (size_t i = 0; i < last; i++) {
+      const Ins& in = ins_[i];
+      switch (in.op) {
+        // (What a block or a loop writes is not followed.)
+        case IF: case IFC: case REP: case LOOP_: depth++; continue;
+        case ELSE: case BREAK: case BREAKC: case BREAKP: continue;
+        case ENDIF: case ENDREP: case ENDLOOP: depth--; continue;
+        case CALL: case CALLNZ: case LABEL_: case RET: return {};
+        case DCL: case DEF: case DEFI: case DEFB: case NOP: continue;
+        default: break;
+      }
+      KillPlan::Step s;
+      if (in.op == TEXKILL) {
+        // (All four components, as the translation tests them.)
+        if (depth > 0 || in.predicated || in.dst.type != TEMP || in.dst.num >= 32) return {};
+        auto it = temps.find(in.dst.num);
+        if (it != temps.end())
+          for (const Place& p : it->second)
+            if (p.kind != Place::kSame && p.kind != Place::kRepeats) return {};
+        s.op = KillPlan::kKill;
+        s.dst = uint8_t(in.dst.num);
+        plan.steps.push_back(s);
+        continue;
+      }
+      if (!in.has_dst || in.dst.type != TEMP) continue;  // (outputs are not read)
+      if (in.dst.num >= 32) return {};
+      Places& to = temps.try_emplace(in.dst.num, Places{}).first->second;
+      static constexpr struct { uint32_t op; KillPlan::Op as; uint8_t sources; } kOps[] = {
+          {MOV, KillPlan::kMov, 1}, {ADD, KillPlan::kAdd, 2}, {SUB, KillPlan::kSub, 2}, {MUL, KillPlan::kMul, 2},
+          {MAD, KillPlan::kMad, 3}, {MIN, KillPlan::kMin, 2}, {MAX, KillPlan::kMax, 2}, {FRC, KillPlan::kFrc, 1},
+          {ABS, KillPlan::kAbs, 1}, {CMP, KillPlan::kCmp, 3}};
+      bool good = depth == 0 && !in.predicated && in.dst.shift == 0 && !in.coissue;
+      Places now;
+      s.dst = uint8_t(in.dst.num);
+      s.mask = uint8_t(in.dst.mask);
+      s.saturate = (in.dst.mod & 1) != 0;
+      if (good && (in.op == TEX || in.op == TEXLDL || in.op == TEXLDD) && in.src.size() >= 2) {
+        const Param& smp = in.src[1];
+        good = smp.num < 16 && smp.swz == 0xE4 && smp.mod == 0 && int(smp.num) != rt_call_.sampler && int(smp.num) != rt_shadow_.sampler;
+        s.sampler = uint8_t(smp.num);
+        // The texel at a place that is followed, at the texture's full size
+        // (the level a number 0); else any texel.
+        auto st = sampler_type_.find(smp.num);
+        KillPlan::Source at;
+        bool known = in.op == TEXLDL && (st == sampler_type_.end() || st->second == ParamType::Sampler2D) && source(in.src[0], &at) &&
+                     ((at.file == KillPlan::kNumber && number(at, 3) == 0.0f) || (place(at, 3).kind == Place::kSame && ZeroLane(plan, at, 3)));
+        bool repeats = false;
+        for (int l = 0; l < 2 && known; l++) {
+          const Place p = place(at, l);
+          known = p.kind == Place::kSame || p.kind == Place::kRepeats;
+          repeats = repeats || p.kind == Place::kRepeats;
+        }
+        s.op = known ? KillPlan::kRead : KillPlan::kTexel;
+        s.sources = known ? 1 : 0;
+        if (known) s.src[0] = at;
+        for (Place& p : now) p.kind = known && repeats ? Place::kRepeats : Place::kSame;
+      } else {
+        const auto* o = std::find_if(std::begin(kOps), std::end(kOps), [&](const auto& k) { return k.op == in.op; });
+        good = good && o != std::end(kOps) && in.src.size() == o->sources;
+        if (good) {
+          s.op = o->as;
+          s.sources = o->sources;
+          for (int k = 0; k < s.sources && good; k++) good = source(in.src[size_t(k)], &s.src[k]);
+        }
+        for (int l = 0; l < 4 && good; l++) {
+          Place p[3], &r = now[size_t(l)];
+          bool still = true, repeats = false;  // all kSame or kRepeats; one kRepeats
+          for (int k = 0; k < s.sources; k++) {
+            p[k] = place(s.src[k], l);
+            still = still && (p[k].kind == Place::kSame || p[k].kind == Place::kRepeats);
+            repeats = repeats || p[k].kind == Place::kRepeats;
+          }
+          r.kind = !still ? Place::kOther : repeats ? Place::kRepeats : Place::kSame;
+          if (still) continue;
+          if (s.op == KillPlan::kMov && !s.saturate) r = p[0];
+          else if (s.op == KillPlan::kAbs && p[0].kind == Place::kPosition && !s.saturate) r = {Place::kPosition, std::fabs(p[0].scale)};
+          else if (s.op == KillPlan::kMul && !s.saturate) {
+            for (int k = 0; k < 2; k++)
+              if (p[k].kind == Place::kPosition && s.src[1 - k].file == KillPlan::kNumber)
+                r = {Place::kPosition, p[k].scale * number(s.src[1 - k], l)};
+          } else if (s.op == KillPlan::kFrc && p[0].kind == Place::kPosition) {
+            // The part after the point of position / 2^n: repeats after 2^n pixels.
+            for (uint32_t n = 1; n <= 64; n *= 2)
+              if (std::fabs(p[0].scale) * float(n) == 1.0f) r.kind = Place::kRepeats, plan.period = std::max(plan.period, n);
+          } else if (s.op == KillPlan::kCmp && p[0].kind == Place::kPosition && p[0].scale >= 0.0f) {
+            r = p[1];  // (a position is never below 0)
+          }
+        }
+      }
+      for (int l = 0; l < 4; l++)
+        if (in.dst.mask & (1u << l)) to[size_t(l)] = good ? now[size_t(l)] : Place{Place::kOther, 1.0f};
+      if (good) plan.steps.push_back(s);
+    }
+    // Only the steps the texkills need (backwards; a mask cut to what is read).
+    uint8_t need[32] = {};
+    std::vector<KillPlan::Step> kept;
+    for (size_t i = plan.steps.size(); i-- > 0;) {
+      KillPlan::Step s = plan.steps[i];
+      if (s.op == KillPlan::kKill) {
+        need[s.dst] = 0xF;
+      } else {
+        s.mask &= need[s.dst];
+        if (!s.mask) continue;
+        need[s.dst] &= uint8_t(~s.mask);
+        for (int k = 0; k < s.sources; k++)
+          for (int l = 0; l < 4; l++) {
+            if (s.op == KillPlan::kRead ? l > 1 : !(s.mask & (1u << l))) continue;
+            if (s.src[k].file == KillPlan::kTemp) need[s.src[k].reg] |= uint8_t(1u << ((s.src[k].swizzle >> (2 * l)) & 3));
+          }
+      }
+      kept.push_back(s);
+    }
+    std::reverse(kept.begin(), kept.end());
+    plan.steps = std::move(kept);
+    // What it reads: registers, colours' lanes, samplers.
+    for (const KillPlan::Step& s : plan.steps) {
+      for (int k = 0; k < s.sources; k++) {
+        uint8_t lanes = 0;
+        for (int l = 0; l < 4; l++)
+          if (s.op == KillPlan::kRead ? l < 2 : (s.mask & (1u << l)) != 0) lanes |= uint8_t(1u << ((s.src[k].swizzle >> (2 * l)) & 3));
+        if (s.src[k].file == KillPlan::kVarying) plan.varyings[s.src[k].reg].lanes |= lanes;
+        if (s.src[k].file != KillPlan::kRegister) continue;
+        size_t n = 0;
+        while (n < plan.registers.size() && plan.registers[n].reg != s.src[k].reg) n++;
+        if (n == plan.registers.size()) plan.registers.push_back({s.src[k].reg, 0});
+        plan.registers[n].lanes |= lanes;
+      }
+      if (s.op == KillPlan::kRead) plan.reads.push_back(s.sampler);
+      if (s.op == KillPlan::kTexel) plan.texels.push_back(s.sampler);
+    }
+    for (std::vector<uint8_t>* v : {&plan.reads, &plan.texels}) {
+      std::sort(v->begin(), v->end());
+      v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
+    plan.ok = true;
+    return plan;
+  }
+  // Whether lane `l` of a temporary is a number 0 (moved there by the last
+  // step that wrote it).
+  static bool ZeroLane(const KillPlan& plan, const KillPlan::Source& s, int l) {
+    if (s.file != KillPlan::kTemp) return false;
+    const int c = (s.swizzle >> (2 * l)) & 3;
+    for (size_t i = plan.steps.size(); i-- > 0;) {
+      const KillPlan::Step& w = plan.steps[i];
+      if (w.op == KillPlan::kKill || w.dst != s.reg || !(w.mask & (1u << c))) continue;
+      return w.op == KillPlan::kMov && w.src[0].file == KillPlan::kNumber &&
+             plan.numbers[w.src[0].reg][size_t((w.src[0].swizzle >> (2 * c)) & 3)] == 0.0f;
+    }
+    return true;  // (temporaries start at 0)
+  }
+
   PixelAlpha PixelAlphaOf() const {
     PixelAlpha r;
     for (const Ins& in : ins_) r.kills += in.op == TEXKILL ? 1 : 0;
@@ -1078,6 +1389,7 @@ class Translator {
       vs3_outputs_[d.num] = s;
     } else if (pixel_ && d.type == INPUT && major_ >= 3) {
       ps3_inputs_[d.num] = {s, d.mod};
+      ps3_reads_[d.num] = d.mask;
     } else if (pixel_ && d.type == INPUT) {
       ps_colors_.insert(d.num);
       if (d.mod & 4) centroid_.insert({kColor, d.num});
@@ -1649,11 +1961,15 @@ class Translator {
 
   // ---- interface
 
-  std::string Varying(Semantic s, bool out, uint32_t mods = 0) {
+  // `reads`: Program::varying_reads, of a pixel shader's input.
+  std::string Varying(Semantic s, bool out, uint32_t mods = 0, uint32_t reads = 0) {
     int l = VaryingLocation(s);
     if (l < 0) Fail("semantic usage " + std::to_string(s.usage) + " cannot be a varying");
     std::string name = "r_var" + std::to_string(l);
-    if (declared_.insert(name).second) {
+    const bool first = declared_.insert(name).second;
+    uint8_t& known = out_->varying_reads.at(size_t(l));
+    known = first ? uint8_t(reads) : known && reads ? uint8_t(known | reads) : uint8_t(0);
+    if (first) {
       std::string q = (mods & 4) ? "centroid " : "";
       io_ += "layout(location = " + std::to_string(l) + ") " + q + (out ? "out" : "in") +
              " vec4 " + name + ";\n";
@@ -1758,7 +2074,7 @@ class Translator {
           if (s.usage == kPosition)
             pre += "  " + v + " = vec4(0.0);\n";
           else
-            pre += "  " + v + " = " + Varying(s, false, sm.second) + ";\n";
+            pre += "  " + v + " = " + Varying(s, false, sm.second, ps3_reads_[reg]) + ";\n";
         }
       } else {
         for (uint32_t n : ps_colors_)
@@ -1860,6 +2176,7 @@ class Translator {
   size_t n_;
   Program* out_;
   bool coverage_ = false;  // TranslateOptions::coverage
+  bool plan_kills_ = false;  // TranslateOptions::kill_plan
   RayReflectionCall rt_call_;  // TranslateOptions::ray_reflection
   RayShadowCall rt_shadow_;    // TranslateOptions::ray_shadow
   bool pixel_ = false;
@@ -1872,6 +2189,7 @@ class Translator {
   bool rel_const_ = false, uses_int_ = false;
   std::map<uint32_t, Semantic> vs_inputs_, vs3_outputs_;
   std::map<uint32_t, std::pair<Semantic, uint32_t>> ps3_inputs_;  // semantic, dcl modifiers
+  std::map<uint32_t, uint32_t> ps3_reads_;                        // their dcl masks
   std::set<uint32_t> ps_colors_, ps_texcoords_;
   std::set<std::pair<uint32_t, uint32_t>> written_, centroid_;
   std::map<uint32_t, ParamType> sampler_type_;

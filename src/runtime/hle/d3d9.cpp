@@ -377,15 +377,21 @@ void SetUpSwapChain(Device& d, uint32_t self) {
 
 // Releases everything bound to the device (Reset, last Release).
 void UnbindAll(Device& d) {
-  for (auto& t : d.textures) Bind(t, 0);
+  for (int i = 0; i < 20; i++) {
+    Bind(d.textures[i], 0);
+    d.bound_tex_ids[i] = 0;
+  }
   for (Device::Stream& st : d.streams) {
     Bind(st.buffer, 0);
     st = {};
   }
+  d.bound_streams = 0;
   Bind(d.indices, 0);
   Bind(d.decl, 0);
   Bind(d.vs, 0);
   Bind(d.ps, 0);
+  d.cached_inputs = nullptr;
+  d.cached_input_count = 0;
 }
 
 int g_perf_level = 0;
@@ -1050,8 +1056,10 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetSoftwareVertexProcessing", D3DDev9_G
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetFVF", D3DDev9_SetFVF, 2) {
-  Bind(Dev(c)->decl, 0);
-  Dev(c)->fvf = Arg(c, 1);
+  Device* d = Dev(c);
+  Bind(d->decl, 0);
+  d->fvf = Arg(c, 1);
+  d->cached_inputs = nullptr;
   return D3D_OK;
 }
 

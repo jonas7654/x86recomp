@@ -26,4 +26,20 @@ inline void ClearNewTarget(id<MTLCommandBuffer> cmd, id<MTLTexture> tex) {
   }
 }
 
+// A depth buffer (its stencil too) cleared to zeros the same way.
+inline void ClearNewDepth(id<MTLCommandBuffer> cmd, id<MTLTexture> tex) {
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.depthAttachment.texture = tex;
+  rp.depthAttachment.loadAction = MTLLoadActionClear;
+  rp.depthAttachment.clearDepth = 0;
+  rp.depthAttachment.storeAction = MTLStoreActionStore;
+  if (tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+    rp.stencilAttachment.texture = tex;
+    rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp.stencilAttachment.clearStencil = 0;
+    rp.stencilAttachment.storeAction = MTLStoreActionStore;
+  }
+  [[cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
+}
+
 }  // namespace recomp::gfx

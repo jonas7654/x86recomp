@@ -204,18 +204,12 @@ bool GuestHeap::IsSegmentStart(uint64_t addr) const {
 }
 
 void GuestHeap::InsertFree(uint64_t addr, uint64_t size) {
-  free_[addr] = size;
+  free_.emplace(addr, size);
   free_by_size_.emplace(size, addr);
 }
 
-void GuestHeap::EraseFree(uint64_t addr) {
-  auto it = free_.find(addr);
-  auto range = free_by_size_.equal_range(it->second);
-  for (auto r = range.first; r != range.second; ++r)
-    if (r->second == addr) {
-      free_by_size_.erase(r);
-      break;
-    }
+void GuestHeap::EraseFreeIt(std::map<uint64_t, uint64_t>::iterator it) {
+  free_by_size_.erase({it->second, it->first});
   free_.erase(it);
 }
 
@@ -223,18 +217,19 @@ uint64_t GuestHeap::Alloc(uint64_t size, bool zero) {
   std::lock_guard<std::mutex> l(mu_);
   uint64_t req = size;
   size = RoundUp(std::max<uint64_t>(size, 1), kAlign);
-  auto it = free_by_size_.lower_bound(size);
+  auto it = free_by_size_.lower_bound({size, 0});
   if (it == free_by_size_.end()) {
     if (max_size_ || !Grow(size)) return 0;
-    it = free_by_size_.lower_bound(size);
+    it = free_by_size_.lower_bound({size, 0});
   }
-  uint64_t addr = it->second, have = it->first;
-  EraseFree(addr);
+  const uint64_t addr = it->second, have = it->first;
+  free_by_size_.erase(it);
+  free_.erase(addr);
   if (have - size >= kAlign)
     InsertFree(addr + size, have - size);
   else
     size = have;
-  used_[addr] = {size, req};
+  used_.emplace(addr, Block{size, req});
   used_bytes_ += size;
   if (zero) std::memset(vm_.mem().ptr(addr), 0, size);
   return addr;
@@ -251,7 +246,7 @@ bool GuestHeap::Free(uint64_t p) {
   auto nx = free_.find(addr + size);
   if (nx != free_.end() && !IsSegmentStart(nx->first)) {
     uint64_t s = nx->second;
-    EraseFree(nx->first);
+    EraseFreeIt(nx);
     size += s;
   }
   // And with the preceding one.
@@ -260,7 +255,7 @@ bool GuestHeap::Free(uint64_t p) {
     --pv;
     if (pv->first + pv->second == addr && !IsSegmentStart(addr)) {
       uint64_t a = pv->first, s = pv->second;
-      EraseFree(a);
+      EraseFreeIt(pv);
       addr = a;
       size += s;
     }
@@ -288,7 +283,7 @@ uint64_t GuestHeap::ReAlloc(uint64_t p, uint64_t size, bool zero,
     if (nx != free_.end() && !IsSegmentStart(nx->first) &&
         old_size + nx->second >= want) {
       uint64_t total = old_size + nx->second;
-      EraseFree(nx->first);
+      EraseFreeIt(nx);
       if (total - want >= kAlign) {
         InsertFree(p + want, total - want);
         total = want;
@@ -316,6 +311,11 @@ GuestHeap::Stats GuestHeap::GetStats() const {
   s.used = used_bytes_;
   if (!free_by_size_.empty()) s.largest_free = free_by_size_.rbegin()->first;
   return s;
+}
+
+uint64_t GuestHeap::UsedBytes() const {
+  std::lock_guard<std::mutex> l(mu_);
+  return used_bytes_;
 }
 
 uint64_t GuestHeap::Size(uint64_t p) const {

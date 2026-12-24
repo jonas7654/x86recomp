@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <set>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "runtime/guest_memory.h"
@@ -89,6 +92,7 @@ class GuestHeap {
     uint64_t segments = 0, segment_count = 0, used = 0, largest_free = 0;
   };
   Stats GetStats() const;
+  uint64_t UsedBytes() const;
 
  private:
   struct Block {
@@ -98,7 +102,7 @@ class GuestHeap {
 
   bool Grow(uint64_t need);
   void InsertFree(uint64_t addr, uint64_t size);
-  void EraseFree(uint64_t addr);
+  void EraseFreeIt(std::map<uint64_t, uint64_t>::iterator it);
   bool IsSegmentStart(uint64_t addr) const;
 
   GuestAllocator& vm_;
@@ -106,9 +110,9 @@ class GuestHeap {
   uint64_t handle_ = 0;
   std::map<uint64_t, uint64_t> segments_;  // base -> size
   uint64_t used_bytes_ = 0;  // of used_
-  std::map<uint64_t, Block> used_;
-  std::map<uint64_t, uint64_t> free_;                // addr -> size
-  std::multimap<uint64_t, uint64_t> free_by_size_;   // size -> addr
+  std::unordered_map<uint64_t, Block> used_;
+  std::map<uint64_t, uint64_t> free_;                        // addr -> size
+  std::set<std::pair<uint64_t, uint64_t>> free_by_size_;     // (size, addr)
   mutable std::mutex mu_;
 };
 

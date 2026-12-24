@@ -27,4 +27,14 @@ void WatchdogAppActive(bool active);
 extern thread_local const char* t_wd_hle_name;
 extern thread_local uint64_t t_wd_hle_ret;
 
+// Both, and hle::t_hle_depth, for calls that go the short way through
+// CallThunk (RECOMP_LEAN_THUNKS): one variable, one thread-local lookup a
+// call. A thread can have both kinds open, one inside the other.
+struct InsideImport {
+  const char* name;
+  uint64_t ret;
+  int depth;
+};
+extern constinit thread_local InsideImport t_inside;
+
 }  // namespace recomp

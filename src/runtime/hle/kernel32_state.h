@@ -69,14 +69,22 @@ std::string GuestMemoryText();
 // <ID>_WAIT_LOG=ms: a guest wait (an HLE call's lifetime) longer than that
 // is logged with the thread, what it waited on and the guest caller (the
 // return address on the stack at entry).
+extern bool g_wait_log_on;
 struct WaitLog {
   const char* what;
   uint64_t object;
   uint32_t caller;
   uint32_t esp;  // for the callers further up
   uint64_t t0;
-  WaitLog(const Ctx& c, const char* what, uint64_t object);
-  ~WaitLog();
+  WaitLog(const Ctx& c, const char* w, uint64_t o) : what(w), object(o), caller(0), esp(0), t0(0) {
+    if (g_wait_log_on) [[unlikely]] Start(c);
+  }
+  ~WaitLog() {
+    if (t0) [[unlikely]] Finish();
+  }
+ private:
+  void Start(const Ctx& c);
+  void Finish();
 };
 void HeapFreeProcess(gaddr p);
 // The process heap itself (GetProcessHeap's), for code that takes a heap.

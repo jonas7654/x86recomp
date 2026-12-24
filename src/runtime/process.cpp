@@ -1,6 +1,9 @@
 // Process and thread bring-up: arena, image, PEB/TEB, TLS, stacks, and the
 // host threads that run guest code.
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -49,6 +52,15 @@ gaddr g_next_teb = 0;  // the next TEB is below it (kTebTop, kTebTop64)
 // call depth, and lifted frames are larger than the originals, so be
 // generous; the memory is only touched as needed.
 constexpr size_t kHostStack = 256u << 20;
+
+// tvOS without extended virtual addressing: a 256 MiB reservation per
+// worker can exhaust the host address space even with few resident pages.
+// This does not change guest stacks or the main thread's private stack.
+#if defined(__APPLE__) && TARGET_OS_TV
+constexpr size_t kWorkerHostStack = 16u << 20;
+#else
+constexpr size_t kWorkerHostStack = kHostStack;
+#endif
 
 // Slots of a thread's static TLS array (fs:[0x2C], gs:[0x58]): the EXE's
 // (0) and one per lifted DLL with static TLS (MapModule).
@@ -130,9 +142,12 @@ void PutWStr(gaddr va, const std::string& s) {
 uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args) {
   // Guest code runs here: faults are guest access violations again.
   struct DepthGuard {
-    int saved = hle::t_hle_depth;
-    DepthGuard() { hle::t_hle_depth = 0; }
-    ~DepthGuard() { hle::t_hle_depth = saved; }
+    int saved = hle::t_hle_depth, inside = t_inside.depth;
+    DepthGuard() { hle::t_hle_depth = t_inside.depth = 0; }
+    ~DepthGuard() {
+      hle::t_hle_depth = saved;
+      t_inside.depth = inside;
+    }
   } guard;
   if (g_proc->x64) {
     // Win64: the callee finds its stack arguments above the return
@@ -161,7 +176,7 @@ uint64_t CallGuest(Ctx& c, gaddr va, std::initializer_list<uint64_t> args) {
   }
   c.esp -= 4;
   Wr32(c.esp, kReturnToHost);
-  Dispatch(c, uint32_t(va), kReturnToHost);
+  DispatchFar(c, uint32_t(va), kReturnToHost);
   c.esp = saved;  // stdcall callees popped their args, cdecl didn't
   return c.eax;
 }
@@ -313,11 +328,14 @@ static uint32_t RunGuestThread(Thread* t, gaddr entry,
 // Starts fn(arg) on a new detached host thread with the big guest stack.
 static void SpawnHostThread(void* (*fn)(void*), void* arg) {
   pthread_attr_t attr;
-  pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, kHostStack);
+  int rc = pthread_attr_init(&attr);
+  if (rc) FatalF("pthread_attr_init: %s (%d)", std::strerror(rc), rc);
+  rc = pthread_attr_setstacksize(&attr, kWorkerHostStack);
+  if (rc) FatalF("pthread_attr_setstacksize(%zu): %s (%d)", kWorkerHostStack, std::strerror(rc), rc);
   pthread_t th;
-  if (pthread_create(&th, &attr, fn, arg) != 0) FatalF("pthread_create failed");
+  rc = pthread_create(&th, &attr, fn, arg);
   pthread_attr_destroy(&attr);
+  if (rc) FatalF("pthread_create (stack %zu): %s (%d)", kWorkerHostStack, std::strerror(rc), rc);
   pthread_detach(th);
 }
 

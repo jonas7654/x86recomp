@@ -163,11 +163,17 @@ inline bool BufferDynamic(const Buffer& b, uint64_t frame) {
 // program's address, which a released program frees for another: the weak
 // reference tells an entry of this program from one left by a program at the
 // same address, without keeping a released program alive.
+inline uint64_t NextProgramSerial() {
+  static std::atomic<uint64_t> seq{1};
+  return seq.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct InputLayout {
   std::weak_ptr<const hlsl::Program> program;
+  uint64_t serial = 0;
   std::vector<gfx::VertexInput> inputs;
   // The entry is this program's (an entry left by a released one is not).
-  bool Of(const hlsl::Program* p) const { return program.lock().get() == p; }
+  bool Of(uint64_t prog_serial) const { return serial == prog_serial && prog_serial != 0; }
 };
 
 struct VertexDecl final : com::Tagged<com::TagOf("d3d9.VertexDecl")> {
@@ -184,6 +190,7 @@ struct Shader final : com::Tagged<com::TagOf("d3d9.Shader")> {
   // A function D3DXCompileShader translated (TranslatedFunction), and
   // the gfx shader made from it.
   std::shared_ptr<const hlsl::Program> program;
+  uint64_t serial = NextProgramSerial();
   gfx::ShaderId id = 0;
   ~Shader() override;
 };
@@ -253,14 +260,20 @@ struct Device final : com::Tagged<com::TagOf("d3d9.Device")> {
   Slot<Surface> render_targets[4];
   Slot<Surface> depth_stencil;
   Slot<Texture> textures[20];  // samplers 0-15, then vertex samplers 0-3
+  gfx::TextureId bound_tex_ids[20] = {};  // kept in sync with textures[] by SetTexture/UnbindAll
   struct Stream {
     Slot<Buffer> buffer;
     uint32_t offset = 0, stride = 0, freq = 1;
   };
   Stream streams[16];
+  uint16_t bound_streams = 0;  // bit s set when streams[s].buffer.obj != nullptr
   Slot<Buffer> indices;
   Slot<VertexDecl> decl;
   Slot<Shader> vs, ps;
+  // Single-entry cache for the currently bound (decl, vs) input layout.
+  // Invalidated whenever decl or vs changes.
+  const gfx::VertexInput* cached_inputs = nullptr;
+  uint32_t cached_input_count = 0;
   RenderStates rs;
   uint32_t ss[20][14] = {};  // samplers 0-15 and the 4 vertex samplers
   // Each sampler's change counter (ShaderDraw::sampler_versions): taken
@@ -301,6 +314,7 @@ struct Device final : com::Tagged<com::TagOf("d3d9.Device")> {
   // draws with a pixel shader (d3d9_draw.cpp), by their HLSL source.
   struct FfVertexShader {
     std::shared_ptr<const hlsl::Program> program;
+    uint64_t serial = 0;
     gfx::ShaderId id = 0;
   };
   std::map<std::string, FfVertexShader> ff_vs;
@@ -328,6 +342,9 @@ void MemoryReport();
 // A draw of `d` reads buffer `b`.
 inline void NoteBufferUse(Device& d, Buffer* b) {
   if (b->shared) b->last_use = d.gfx->FrameSerial();
+}
+inline void NoteBufferUse(Buffer* b, uint64_t frame) {
+  if (b->shared) b->last_use = frame;
 }
 
 // IUnknown::QueryInterface for an object with one interface `iid` (and

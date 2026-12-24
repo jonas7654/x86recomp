@@ -340,6 +340,7 @@ const Device::FfVertexShader& FfVertexShaderFor(Device& d, float (*c)[4]) {
                err.c_str());
       Device::FfVertexShader v;
       v.id = d.gfx->CreateShader(*p);
+      v.serial = NextProgramSerial();
       v.program = std::move(p);
       it = d.ff_vs.emplace(src, std::move(v)).first;
     }
@@ -513,6 +514,7 @@ const Device::FfVertexShader& FfPixelShaderFor(Device& d, float (*c)[4]) {
                src.c_str());
       Device::FfVertexShader v;
       v.id = d.gfx->CreateShader(*p);
+      v.serial = NextProgramSerial();
       v.program = std::move(p);
       it = d.ff_ps.emplace(src, std::move(v)).first;
     }
@@ -549,7 +551,7 @@ void PruneLayouts(Map& layouts) {
 // (`ff`: for a stand-in shader), worked out on their first draw together.
 const std::vector<gfx::VertexInput>& InputsFor(Device& d,
                                                const std::shared_ptr<const hlsl::Program>& prog,
-                                               bool ff, const char* what) {
+                                               uint64_t prog_serial, bool ff, const char* what) {
   InputLayout* l;
   std::vector<guest::D3DVERTEXELEMENT9> from_fvf;
   const std::vector<guest::D3DVERTEXELEMENT9>* elements;
@@ -557,13 +559,13 @@ const std::vector<gfx::VertexInput>& InputsFor(Device& d,
     if (decl->layouts.size() >= kPruneLayoutsAt) PruneLayouts(decl->layouts);
     auto [it, fresh] = decl->layouts.try_emplace(prog.get());
     l = &it->second;
-    if (!fresh && l->Of(prog.get())) return l->inputs;
+    if (!fresh && l->Of(prog_serial)) return l->inputs;
     elements = &decl->elements;
   } else if (d.fvf) {
     if (d.fvf_layouts.size() >= kPruneLayoutsAt) PruneLayouts(d.fvf_layouts);
     auto [it, fresh] = d.fvf_layouts.try_emplace({d.fvf | uint64_t(ff) << 32, prog.get()});
     l = &it->second;
-    if (!fresh && l->Of(prog.get())) return l->inputs;
+    if (!fresh && l->Of(prog_serial)) return l->inputs;
     from_fvf = FvfElements(d.fvf);
     // The stand-in shader reads a pretransformed position as POSITION.
     if (ff)
@@ -574,6 +576,7 @@ const std::vector<gfx::VertexInput>& InputsFor(Device& d,
     FatalF("d3d9: %s without a vertex declaration or FVF", what);
   }
   l->program = prog;
+  l->serial = prog_serial;
   const auto& sem = prog->inputs;
   l->inputs.resize(sem.size());
   for (size_t i = 0; i < sem.size(); i++) {
@@ -630,10 +633,19 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
     ff = &FfVertexShaderFor(d, ff_consts);
     if (perf::On()) g_perf.standin_vs.fetch_add(1, std::memory_order_relaxed);
   }
-  const std::vector<gfx::VertexInput>& inputs =
-      InputsFor(d, ff ? ff->program : vs->program, ff != nullptr, what);
-  sd.inputs = inputs.data();
-  sd.input_count = uint32_t(inputs.size());
+  if (!ff && d.cached_inputs) {
+    sd.inputs = d.cached_inputs;
+    sd.input_count = d.cached_input_count;
+  } else {
+    const std::vector<gfx::VertexInput>& inputs =
+        InputsFor(d, ff ? ff->program : vs->program, ff ? ff->serial : vs->serial, ff != nullptr, what);
+    sd.inputs = inputs.data();
+    sd.input_count = uint32_t(inputs.size());
+    if (!ff && d.decl.obj) {
+      d.cached_inputs = sd.inputs;
+      d.cached_input_count = sd.input_count;
+    }
+  }
 
   // Instancing (SetStreamSourceFreq, indexed draws only): stream 0 has
   // INDEXEDDATA | the number of instances, the others INSTANCEDATA | how
@@ -647,8 +659,9 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   sd.instanced = instanced;
   // Buffer versions only for a device that asks (ray tracing).
   const bool versions = d.buffer_versions;
-  const uint64_t frame = versions ? d.gfx->FrameSerial() : 0;
-  for (int s = 0; s < 16; s++) {
+  const uint64_t frame = (versions || d.shared_buffers) ? d.gfx->FrameSerial() : 0;
+  for (uint32_t mask = d.bound_streams; mask; mask &= mask - 1) {
+    const int s = std::countr_zero(mask);
     const Device::Stream& st = d.streams[s];
     if (st.freq != 1 && st.buffer.guest && !(st.freq & (kIndexedData | kInstanceData)))
       FatalF("d3d9: %s with stream %d frequency %08X (not supported)", what, s, st.freq);
@@ -663,10 +676,27 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
       sd.streams[s].buffer_offset = st.offset;
       sd.streams[s].dynamic = BufferDynamic(*b, frame);
     }
-    NoteBufferUse(d, b);
+    NoteBufferUse(b, frame);
     if (instanced && (st.freq & kInstanceData)) {
       per_instance[s] = sd.streams[s];
       sd.streams[s].stride = 0;
+    }
+  }
+  // All of them in one call where the device takes that, and no instance's
+  // element lies past its buffer (there the last one that fits is kept, below).
+  if (instances > 1 && d.gfx->DrawsInstances()) {
+    auto step = [&d](int s) { return std::max<uint32_t>(d.streams[s].freq & 0x3FFFFFFF, 1); };
+    bool fits = true;
+    for (int s = 0; s < 16; s++)
+      if (const gfx::VertexStream& v = per_instance[s]; v.data)
+        fits = fits && uint64_t((instances - 1) / step(s)) * v.stride < v.size;
+    if (fits) {
+      sd.instances = instances;
+      for (int s = 0; s < 16; s++)
+        if (per_instance[s].data) {
+          sd.streams[s].stride = per_instance[s].stride;
+          sd.streams[s].step = step(s);
+        }
     }
   }
 
@@ -682,10 +712,7 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   sd.ps_float_version = ffp ? 0 : d.ps_f_version;
   sd.vs_ib_version = d.vs_ib_version;
   sd.ps_ib_version = d.ps_ib_version;
-  for (int i = 0; i < 20; i++) {
-    const Texture* t = d.textures[i].obj;
-    sd.textures[i] = t ? t->tex : 0;
-  }
+  std::memcpy(sd.textures, d.bound_tex_ids, sizeof sd.textures);
   sd.sampler_states = d.ss;
   sd.sampler_versions = d.ss_version;
   // The changed state goes with the draw (one call into gfx).
@@ -696,6 +723,7 @@ void DrawCounted(Device& d, gfx::ShaderDraw& sd, const char* what) {
   sd.viewport = changes.has_viewport ? &changes.viewport : nullptr;
   sd.scissor = changes.has_scissor ? &changes.scissor : nullptr;
   d.gfx->DrawShader(sd);
+  if (sd.instances > 1) return;
   sd.states = nullptr;  // (applied by the first instance)
   sd.state_count = 0;
   sd.viewport = nullptr;
@@ -775,6 +803,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::DrawPrimitiveUP", D3DDev9_DrawPrimitive
   sd.streams[0] = {static_cast<const uint8_t*>(GPtr(Arg(c, 3))), bytes, stride};
   Draw(*d, sd, "DrawPrimitiveUP");
   Bind(d->streams[0].buffer, 0);
+  d->bound_streams &= ~uint16_t(1);
   d->streams[0].offset = d->streams[0].stride = 0;
   return D3D_OK;
 }
@@ -799,6 +828,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::DrawIndexedPrimitiveUP", D3DDev9_DrawIn
   sd.streams[0] = {static_cast<const uint8_t*>(GPtr(Arg(c, 7))), vbytes, stride};
   Draw(*d, sd, "DrawIndexedPrimitiveUP");
   Bind(d->streams[0].buffer, 0);
+  d->bound_streams &= ~uint16_t(1);
   d->streams[0].offset = d->streams[0].stride = 0;
   Bind(d->indices, 0);
   return D3D_OK;

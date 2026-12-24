@@ -43,7 +43,7 @@ uint64_t SharedHeap::Alloc(const void* user, uint64_t done, uint64_t size, bool 
     ReclaimLocked(user, done);
     p = heap_->Alloc(size, zero);
   }
-  if (p) peak_ = std::max(peak_, heap_->GetStats().used);
+  if (p) peak_ = std::max(peak_, heap_->UsedBytes());
   return p;
 }
 

@@ -24,8 +24,11 @@
 
 #include "runtime/x87.h"
 
+#include <array>
+#include <atomic>
 #include <bit>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -36,6 +39,7 @@ extern "C" {
 namespace recomp::x87 {
 
 bool g_softfloat_only = false;
+std::atomic<int8_t> g_fast_atan{-1};
 
 // Hot helpers of the arithmetic path are forced inline: as calls they pass
 // F80s and small result structs through memory (store-forwarding stalls).
@@ -1232,6 +1236,125 @@ void AtanParts(Q t, Q* head, Q* tail) {
   }
 }
 
+// --- fixed-point fast path for fpatan ----------------------------------
+//
+// atan(t) for t = v / u = 2^-s (v's / u's significand) in [2^-21, 1], in
+// unsigned fixed point (value = x / 2^127) like FastTrig:
+//   c = k/128 next to t, w = (t - c) / (1 + t c), atan(t) = atan(c) + atan(w),
+//   atan(w) = w - w z (1/3 - z/5 + z^2/7 - z^3/9), z = w^2, |w| < 2^-7.99.
+// w = N / D with N = 128 v - k u and D = 128 u + k v exact integers below
+// 2^92. The quotient comes in two steps from the host's double division: q1
+// from |N| / D in units of 2^-70, q2 from what is exactly left over in units
+// of 2^-120. Three roundings of 2^-53 and D's cut-off bits put q1 within 2^11
+// of the quotient, so |q2| < 2^62, and leave an error below 2^-109. k need
+// not be the nearest: the bound on |w| has room for the double's error.
+//
+// Error, relative to atan(t): z within 2 units of 2^-78, the sum within 4 of
+// 2^-64 (its next term, z^4/11, is below 2^-67), so z times the sum within
+// 2^-76.2, w times that within |w| 2^-76.2, and |w| <= atan(t) for k = 0,
+// smaller still against it for others. With the quotient's error, the
+// table's (below 2^-106) and the binary128 path's own (below 2^-106) that is
+// less than 2^-76. pi/2 and pi are exact (66 bits); adding atan(t) or taking
+// it off leaves a result no smaller than atan(t). As a number in [1, 2) the
+// result is then off by less than 2^-75: when it lies further than that from
+// every rounding boundary of the 64-bit significand, it rounds as the
+// binary128 path's does, C1 included. The others, about one in 1,000, are
+// left to that path.
+
+// atan(k/128) as fixed point, from the binary128 path itself.
+const U128* AtanFix() {
+  static const std::array<U128, 129> table = [] {
+    std::array<U128, 129> a{};
+    SfBegin(softfloat_round_near_even, 80);
+    for (int k = 1; k <= 128; ++k) {
+      Q head, tail;
+      AtanParts(QScale(QInt(k), -7), &head, &tail);
+      a[size_t(k)] = FixFromQ(QAdd(head, tail));
+    }
+    return a;
+  }();
+  return table.data();
+}
+
+// x's highest 64 bits as a double and how far they were shifted down.
+double TopDouble(U128 x, int* down) {
+  int lz = Clz128(uint64_t(x >> 64), uint64_t(x));
+  *down = 64 - lz;
+  return double(uint64_t((x << lz) >> 64));
+}
+double PowerOfTwo(int e) { return std::bit_cast<double>(uint64_t(1023 + e) << 52); }
+
+// atan2 of the magnitudes y / x: `swap`: y > x, `v` the smaller and `u` the
+// larger one's significand, 2^-s between their exponents (s <= 20); `sx`: x
+// negative. The value is the result / 2^127 * 2^exp, in [1, 2).
+U128 AtanFixed(uint64_t v, uint64_t u, int s, bool swap, bool sx, int* exp) {
+  const U128 vi = v, ui = U128(u) << s;
+  const double t = double(v) / double(u) * PowerOfTwo(-s);
+  const uint32_t k = uint32_t(t * 128 + 0.5);
+  const U128 a = vi << 7, b = ui * k, d = (ui << 7) + vi * k;
+  const bool below = a < b;  // t < c
+  const U128 n = below ? b - a : a - b;
+  U128 w = 0;
+  if (n) {
+    int nd, dd;
+    const double nt = TopDouble(n, &nd), inv = 1.0 / TopDouble(d, &dd);
+    const uint64_t q1 = uint64_t(nt * inv * PowerOfTwo(nd - dd + 70));
+    w = U128(q1) << 57;
+    const __int128 rest = __int128((n << 70) - U128(q1) * d);  // small: exact modulo 2^128
+    if (rest) {
+      int rd;
+      const double rt = TopDouble(U128(rest < 0 ? -rest : rest), &rd);
+      const U128 q2 = uint64_t(rt * inv * PowerOfTwo(rd - dd + 50));
+      w = rest < 0 ? w - (q2 << 7) : w + (q2 << 7);
+    }
+  }
+  const uint64_t w71 = uint64_t(w >> 56);                     // units of 2^-71
+  const uint64_t z = uint64_t((U128(w71) * w71) >> 64);       // 2^-78
+  const auto times_z = [z](uint64_t x) { return uint64_t((U128(z) * x) >> 78); };  // both, and the result, in 2^-64
+  uint64_t sum = 0x3333333333333333ull - times_z(0x2492492492492492ull - times_z(0x1C71C71C71C71C71ull));
+  sum = 0x5555555555555555ull - times_z(sum);
+  const uint64_t zs = uint64_t((U128(z) * sum) >> 64);        // 2^-78
+  const U128 cube = ((U128(uint64_t(w >> 64)) * zs) >> 14) + (((U128(uint64_t(w)) * zs) >> 64) >> 14);
+  const U128 at = AtanFix()[k], aw = w - cube;
+  U128 r = below ? at - aw : at + aw;
+  *exp = 0;
+  if (swap || sx) {  // units of 2^-126
+    const U128 half_pi = ((U128(kPi66Hi) << 64) | kPi66Lo) << 61;
+    r >>= 1;
+    r = !swap ? 2 * half_pi - r : sx ? half_pi + r : half_pi - r;
+    *exp = 1;
+  }
+  const int lz = Clz128(uint64_t(r >> 64), uint64_t(r));
+  *exp -= lz;
+  return r << lz;
+}
+
+bool FastAtan(uint64_t v, uint64_t u, int s, bool swap, bool sx, bool sign, int rc,
+              Rounded* out) {
+  if (s > 20) return false;
+  int exp;
+  const U128 r = AtanFixed(v, u, s, swap, sx, &exp);
+  const uint64_t hi = uint64_t(r >> 64), lo = uint64_t(r);
+  constexpr uint64_t kMargin = 1ull << 52;  // 2^-75, lo in units of 2^-127
+  const uint64_t d_half = lo > kHalf ? lo - kHalf : kHalf - lo;
+  const uint64_t d_edge = lo < kHalf ? lo : 0 - lo;
+  if (d_half <= kMargin || d_edge <= kMargin) return false;
+  *out = RoundPack(sign, 0x3FFF + exp, hi, lo, 64, rc);
+  return true;
+}
+
+[[gnu::noinline]] bool AskFastAtan() {
+  const char* e = std::getenv("RECOMP_FAST_ATAN");
+  const bool on = e && !std::strcmp(e, "1");
+  if (on) std::fprintf(stderr, "x87: arctangent in fixed point (RECOMP_FAST_ATAN)\n");
+  g_fast_atan.store(on, std::memory_order_relaxed);
+  return on;
+}
+bool FastAtanOn() {
+  const int8_t on = g_fast_atan.load(std::memory_order_relaxed);
+  return !g_softfloat_only && (on < 0 ? AskFastAtan() : on != 0);
+}
+
 // log2(m * 2^e) for an exact binary128 m in [sqrt(1/2), sqrt(2)).
 Q Log2Core(Q m, int e) {
   int k = static_cast<int>(f128_to_i32(QScale(m, 6), softfloat_round_near_even,
@@ -2117,6 +2240,11 @@ void Patan(State& s) {
     bool swap = ny.exp > nx.exp || (ny.exp == nx.exp && ny.sig > nx.sig);
     Norm u = swap ? ny : nx, v = swap ? nx : ny;
     int dexp = v.exp - u.exp;
+    if (Rounded fast; FastAtanOn() && FastAtan(v.sig, u.sig, -dexp, swap, sx, sy, rc, &fast)) {
+      Commit(s, 1, Transcendental(fast, den));
+      Pop(s);
+      return;
+    }
     SfBegin(softfloat_round_near_even, 80);
     Q result;
     int extra = 0;

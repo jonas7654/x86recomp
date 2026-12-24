@@ -12,18 +12,25 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <sys/resource.h>
+#include <dlfcn.h>
+#include <pthread.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <thread>
+#include <chrono>
 #include <vector>
 
 #include "runtime/hle/user32_window.h"
 #include "runtime/log.h"
 #include "runtime/perf.h"
 #include "runtime/platform.h"
+#include "runtime/hle/limiter_wait.h"
 #include "runtime/runtime.h"
 #include "runtime/watchdog.h"
 
@@ -64,6 +71,210 @@ void SaveFrame(gfx::Device& dev, int w, int h, const std::string& path) {
 }
 
 }  // namespace
+
+// <ID>_CPU_THREADS=1: the threads that took the most CPU time (user and
+// system) since the last FPS report, by name (or Mach thread id), in ms a
+// frame; for finding what keeps a device's CPU busy.
+static std::string CpuThreadsNote(size_t frames) {
+#if defined(__APPLE__)
+  struct Seen { uint64_t ns; std::string name; };
+  static std::unordered_map<uint64_t, uint64_t> before;  // thread id -> CPU ns at the last report
+  thread_act_array_t list = nullptr;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return "";
+  std::vector<std::pair<uint64_t, Seen>> now;
+  for (mach_msg_type_number_t i = 0; i < count; i++) {
+    thread_identifier_info_data_t id{};
+    mach_msg_type_number_t n = THREAD_IDENTIFIER_INFO_COUNT;
+    thread_extended_info_data_t ex{};
+    mach_msg_type_number_t m = THREAD_EXTENDED_INFO_COUNT;
+    if (thread_info(list[i], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&id), &n) == KERN_SUCCESS &&
+        thread_info(list[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&ex), &m) == KERN_SUCCESS)
+      now.push_back({id.thread_id, {ex.pth_user_time + ex.pth_system_time, std::string(ex.pth_name, strnlen(ex.pth_name, sizeof ex.pth_name))}});
+    mach_port_deallocate(mach_task_self(), list[i]);
+  }
+  vm_deallocate(mach_task_self(), vm_address_t(list), vm_size_t(count) * sizeof *list);
+  std::vector<std::pair<uint64_t, std::string>> used;  // ns since the last report, name
+  std::unordered_map<uint64_t, uint64_t> next;
+  for (const auto& [tid, seen] : now) {
+    next[tid] = seen.ns;
+    auto it = before.find(tid);
+    const uint64_t d = seen.ns - (it != before.end() && it->second <= seen.ns ? it->second : 0);
+    char label[80];
+    std::snprintf(label, sizeof label, "%s#%llx", seen.name.c_str(), (unsigned long long)tid);
+    used.push_back({d, label});
+  }
+  const bool first = before.empty();
+  before.swap(next);
+  if (first || !frames) return "";
+  std::sort(used.begin(), used.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::string out = "cpu threads (ms a frame):";
+  uint64_t rest = 0;
+  for (size_t i = 0; i < used.size(); i++) {
+    if (i < 10) {
+      char t[112];
+      std::snprintf(t, sizeof t, " %s %.1f", used[i].second.c_str(), double(used[i].first) / 1e6 / double(frames));
+      out += t;
+    } else {
+      rest += used[i].first;
+    }
+  }
+  char t[64];
+  std::snprintf(t, sizeof t, "; %zu others %.1f", used.size() > 10 ? used.size() - 10 : 0, double(rest) / 1e6 / double(frames));
+  return out + t;
+#else
+  (void)frames;
+  return "";
+#endif
+}
+
+// <ID>_SAMPLE=name[,name...]: a sampling CPU profiler for the threads whose
+// names contain one of the names (e.g. RenderThread). About 1000 times a
+// second each such thread that is running (not waiting) is stopped, its pc
+// and the return addresses of up to 15 frames (frame pointers, inside its
+// stack) copied, and it is resumed; nothing is allocated while it is
+// stopped (it may hold the allocator's lock). Every 10 s the hottest
+// addresses are logged as image+offset (offline: atos against the build's
+// binaries), where the time is spent (leaf) and inclusive (any frame).
+#if defined(__APPLE__) && defined(__arm64__)
+namespace {
+struct Sampled {
+  std::unordered_map<uintptr_t, uint32_t> leaf, incl;
+  uint64_t samples = 0, stopped = 0;
+};
+
+std::string SampleTop(const std::unordered_map<uintptr_t, uint32_t>& m, size_t n) {
+  std::vector<std::pair<uint32_t, uintptr_t>> v;
+  v.reserve(m.size());
+  for (const auto& [a, k] : m) v.push_back({k, a});
+  std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+  std::string out;
+  for (size_t i = 0; i < v.size() && i < n; i++) {
+    Dl_info info{};
+    char t[160];
+    if (dladdr(reinterpret_cast<void*>(v[i].second), &info) && info.dli_fbase) {
+      const char* f = info.dli_fname ? std::strrchr(info.dli_fname, '/') : nullptr;
+      std::snprintf(t, sizeof t, " %s+0x%llx %u", f ? f + 1 : "?",
+                    (unsigned long long)(v[i].second - uintptr_t(info.dli_fbase)), v[i].first);
+    } else {
+      std::snprintf(t, sizeof t, " 0x%llx %u", (unsigned long long)v[i].second, v[i].first);
+    }
+    out += t;
+  }
+  return out;
+}
+
+void SamplerLoop(std::vector<std::string> names) {
+  platform::SetThreadName("recomp-sampler");
+  std::unordered_map<uint64_t, Sampled> by;  // by thread id
+  std::unordered_map<uint64_t, std::string> label;
+  const thread_act_t self = mach_thread_self();
+  uint64_t next_report = platform::MonotonicNs() + 10000000000ull, next_list = 0;
+  std::vector<std::pair<thread_act_t, uint64_t>> watched;  // send rights we hold
+  for (;;) {
+    const uint64_t now = platform::MonotonicNs();
+    if (now >= next_list) {  // who to watch, once a second (threads come and go)
+      for (auto& w : watched) mach_port_deallocate(mach_task_self(), w.first);
+      watched.clear();
+      thread_act_array_t list = nullptr;
+      mach_msg_type_number_t count = 0;
+      if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
+        for (mach_msg_type_number_t i = 0; i < count; i++) {
+          thread_extended_info_data_t ex{};
+          mach_msg_type_number_t m = THREAD_EXTENDED_INFO_COUNT;
+          thread_identifier_info_data_t id{};
+          mach_msg_type_number_t n = THREAD_IDENTIFIER_INFO_COUNT;
+          bool keep = false;
+          if (list[i] != self &&
+              thread_info(list[i], THREAD_EXTENDED_INFO, reinterpret_cast<thread_info_t>(&ex), &m) == KERN_SUCCESS &&
+              thread_info(list[i], THREAD_IDENTIFIER_INFO, reinterpret_cast<thread_info_t>(&id), &n) == KERN_SUCCESS) {
+            const std::string name(ex.pth_name, strnlen(ex.pth_name, sizeof ex.pth_name));
+            for (const std::string& want : names)
+              if (!want.empty() && name.find(want) != std::string::npos) keep = true;
+            if (keep) {
+              watched.push_back({list[i], id.thread_id});
+              label[id.thread_id] = name;
+            }
+          }
+          if (!keep) mach_port_deallocate(mach_task_self(), list[i]);
+        }
+        vm_deallocate(mach_task_self(), vm_address_t(list), vm_size_t(count) * sizeof *list);
+      }
+      next_list = now + 1000000000ull;
+    }
+    for (const auto& [th, tid] : watched) {
+      thread_basic_info_data_t bi{};
+      mach_msg_type_number_t bn = THREAD_BASIC_INFO_COUNT;
+      if (thread_info(th, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&bi), &bn) != KERN_SUCCESS) continue;
+      Sampled& s = by[tid];  // (allocates here, before the thread is stopped)
+      s.samples++;
+      if (bi.run_state != TH_STATE_RUNNING) continue;
+      pthread_t pt = pthread_from_mach_thread_np(th);
+      if (!pt) continue;
+      const uintptr_t top = uintptr_t(pthread_get_stackaddr_np(pt));
+      const uintptr_t bottom = top - pthread_get_stacksize_np(pt);
+      uintptr_t frames[16];
+      int nf = 0;
+      if (thread_suspend(th) != KERN_SUCCESS) continue;
+      arm_thread_state64_t st{};
+      mach_msg_type_number_t sn = ARM_THREAD_STATE64_COUNT;
+      if (thread_get_state(th, ARM_THREAD_STATE64, reinterpret_cast<thread_state_t>(&st), &sn) == KERN_SUCCESS) {
+        frames[nf++] = uintptr_t(arm_thread_state64_get_pc(st));
+        uintptr_t fp = uintptr_t(arm_thread_state64_get_fp(st));
+        while (nf < 16 && fp >= bottom && fp + 16 <= top && (fp & 7) == 0) {
+          const uintptr_t* rec = reinterpret_cast<const uintptr_t*>(fp);
+          const uintptr_t ret = rec[1], up = rec[0];
+          if (!ret) break;
+          frames[nf++] = ret - 4;  // the call, not the instruction after it
+          if (up <= fp) break;
+          fp = up;
+        }
+      }
+      thread_resume(th);
+      if (!nf) continue;
+      s.stopped++;
+      s.leaf[frames[0]]++;
+      for (int i = 0; i < nf; i++) {
+        bool seen = false;  // once a sample (recursion)
+        for (int j = 0; j < i; j++) seen |= frames[j] == frames[i];
+        if (!seen) s.incl[frames[i]]++;
+      }
+    }
+    if (now >= next_report) {
+      for (auto& [tid, s] : by) {
+        if (!s.samples) continue;
+        WarnF("sample: %s#%llx %llu samples, %llu running; leaf:%s\n", label[tid].c_str(), (unsigned long long)tid,
+              (unsigned long long)s.samples, (unsigned long long)s.stopped, SampleTop(s.leaf, 40).c_str());
+        WarnF("sample: %s#%llx inclusive:%s\n", label[tid].c_str(), (unsigned long long)tid,
+              SampleTop(s.incl, 60).c_str());
+        s = Sampled{};
+      }
+      next_report = now + 10000000000ull;
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(1000));
+  }
+}
+}  // namespace
+#endif
+
+static void StartSampler() {
+#if defined(__APPLE__) && defined(__arm64__)
+  static bool started = false;
+  if (started) return;
+  started = true;
+  const char* e = Env("SAMPLE");
+  if (!e || !*e) return;
+  std::vector<std::string> names;
+  for (const char* p = e; *p;) {
+    const char* q = std::strchr(p, ',');
+    names.emplace_back(p, q ? size_t(q - p) : std::strlen(p));
+    if (!q) break;
+    p = q + 1;
+  }
+  WarnF("sample: sampling threads named like %s, about 1000 times a second\n", e);
+  std::thread(SamplerLoop, std::move(names)).detach();
+#endif
+}
 
 // The process's memory for the FPS report: its footprint (what the system
 // counts against it) and, on iOS and tvOS, how much more it may take before
@@ -118,11 +329,36 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
   if (limit_ns > 0) {
     static Uint64 next = 0;
     Uint64 now = SDL_GetTicksNS();
+    // <ID>_FPS_LIMIT_WAIT (limiter_wait.h): 1 or 2 wait on one absolute
+    // deadline instead of SDL_DelayPrecise's polling and busy-wait.
+    static const int wait_mode = limiter::ParseWaitMode(Env("FPS_LIMIT_WAIT"));
+    static limiter::WakeStats wake;
+    static bool announced = false;
     if (next > now) {
-      SDL_DelayPrecise(next - now);
+      if (wait_mode) {
+        if (!announced) WarnF("present: FPS limit waits on a deadline (mode %d)\n", wait_mode);
+        announced = true;
+        const int64_t late = limiter::WaitFor(next - now, platform::MonotonicNs,
+                                              wait_mode == 1 ? platform::SleepUntilNs : platform::WaitUntilNs);
+        if (wake.Add(late)) {
+          WarnF("present: limiter woke %.0f us late on average, %.0f us at most, %llu early (%llu waits)\n",
+                wake.MeanLateUs(), double(wake.late_max_ns) / 1e3, (unsigned long long)wake.early,
+                (unsigned long long)wake.waits);
+          wake.Reset();
+        }
+      } else {
+        SDL_DelayPrecise(next - now);
+      }
       now = SDL_GetTicksNS();
     }
-    next = (next && now - next < Uint64(limit_ns)) ? next + Uint64(limit_ns) : now + Uint64(limit_ns);
+    // <ID>_FPS_LIMIT_REPHASE=1: limiter::NextStart's rephase.
+    static const bool rephase = [] {
+      const char* e = Env("FPS_LIMIT_REPHASE");
+      const bool on = e && *e == '1';
+      if (on) WarnF("present: FPS limit starts a new grid after a late frame\n");
+      return on;
+    }();
+    next = limiter::NextStart(next, now, Uint64(limit_ns), rephase);
   }
   // Shots after presenting: the front buffer holds the frame as shown.
   static int frame = 0;
@@ -177,6 +413,7 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
       last = now;
     }
   }
+  StartSampler();
   if (report_s > 0) {
     static Uint64 last = 0, first = 0, t0 = 0;
     static std::vector<double> dts;
@@ -211,11 +448,36 @@ void PresentFrame(gfx::Device& dev, int w, int h) {
       char lat_text[64] = "";
       if (dev.TakePresentLatency(&lm, &l99))
         std::snprintf(lat_text, sizeof lat_text, "; present to display ms: median %.1f p99 %.1f", lm, l99);
+      // The process's CPU time (all its threads, user and system) since the
+      // last report: a frame's share, and the cores it kept busy on average.
+      // On a device whose CPU and GPU share one power and heat budget, this
+      // is what the CPU adds to the heat.
+      char cpu_text[64] = "";
+      {
+        static double cpu_before = -1;
+        rusage ru{};
+        if (getrusage(RUSAGE_SELF, &ru) == 0) {
+          const double cpu = double(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+                             double(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
+          if (cpu_before >= 0)
+            std::snprintf(cpu_text, sizeof cpu_text, "; CPU %.1f ms a frame, %.2f cores",
+                          (cpu - cpu_before) * 1e3 / double(dts.size()), (cpu - cpu_before) / ((now - first) / 1e9));
+          cpu_before = cpu;
+        }
+      }
       WarnF("fps: %.2f at t=%.1f s (interval ms: min %.3f p1 %.3f median %.3f p99 %.3f max %.3f; "
-            "%.1f PeekMessage a frame%s%s%s%s)\n",
+            "%.1f PeekMessage a frame%s%s%s%s%s)\n",
             dts.size() / ((now - first) / 1e9), (now - t0) / 1e9, dts.front(), q(0.01),
             q(0.5), q(0.99), dts.back(), double(peeks - peeks_before) / double(dts.size()),
-            gpu_text, shown_text, lat_text, MemoryNote().c_str());
+            gpu_text, shown_text, lat_text, MemoryNote().c_str(), cpu_text);
+      static const bool threads = [] {
+        const char* e = Env("CPU_THREADS");
+        return e && *e == '1';
+      }();
+      if (threads) {
+        const std::string t = CpuThreadsNote(dts.size());
+        if (!t.empty()) WarnF("%s\n", t.c_str());
+      }
       peeks_before = peeks;
       dts.clear();
       first = now;

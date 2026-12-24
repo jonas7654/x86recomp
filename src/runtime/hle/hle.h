@@ -16,6 +16,7 @@
 // layouts) can be called from x64 code; calling another is fatal and
 // names it.
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -144,6 +145,12 @@ std::string NormaliseDll(std::string dll);
 
 // Called by Dispatch for any address in the thunk region.
 void CallThunk(Ctx& c, gaddr thunk);
+
+// RECOMP_LEAN_THUNKS=1: calls that need neither the graphics lock nor
+// tracing or timing go a short way through CallThunk. Read once, before
+// guest code runs.
+void PrepareThunks();
+extern std::atomic<bool> g_lean_thunks;
 
 // Pseudo module handles for DLLs the game loads (LoadLibrary/
 // GetModuleHandle). Returns 0 for DLLs we don't provide.

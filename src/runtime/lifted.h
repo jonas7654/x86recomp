@@ -28,7 +28,17 @@ extern const uint32_t kLiftedFunctionCount;
 // Hands that table to the runtime (runtime/dispatch.cpp), which as a shared
 // library cannot refer to it; called from runtime/lifted_table.cpp, which
 // recomp_add_lifted compiles into the game's lifted code.
-void RegisterLiftedFunctions(const LiftedFn* fns, uint32_t count);
+struct NearTable;
+void RegisterLiftedFunctions(const LiftedFn* fns, uint32_t count, NearTable* near_table = nullptr);
+
+// The executable's functions that start at a multiple of 16 bytes, by address, as nearly all do. An indirect call looks
+// here first, where it happens, and asks the runtime only for the rest. Lives in the program (runtime/lifted_table.cpp),
+// filled by InitDispatch; empty: every call asks the runtime.
+struct NearTable {
+  GuestFn const* fn = nullptr;
+  uint32_t lo = 0, count = 0;
+};
+extern NearTable g_near;
 
 // Thrown at manifest `resume` sites: the guest abandons the current call
 // chain and continues at `target` in the frame whose EBP is `ebp` (SEH
@@ -46,7 +56,14 @@ struct GuestResume {
 // overloads with 64-bit addresses instead, so its literals never pick the
 // 32-bit ones.
 #ifndef RECOMP_LIFT_X64
-void Dispatch(Ctx& c, uint32_t target, uint32_t va);
+void DispatchFar(Ctx& c, uint32_t target, uint32_t va);
+[[gnu::always_inline]] inline void Dispatch(Ctx& c, uint32_t target, uint32_t va) {
+  const uint32_t off = target - g_near.lo, i = off >> 4 | off << 28;  // (not at a multiple of 16: a number too large)
+  if (i < g_near.count) [[likely]] {
+    if (GuestFn fn = g_near.fn[i]) [[likely]] return fn(c);
+  }
+  DispatchFar(c, target, va);
+}
 #endif
 // Dispatches to r.target, and again for each later GuestResume into the
 // same frame (r.ebp) thrown while that continuation runs.

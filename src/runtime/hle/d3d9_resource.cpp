@@ -8,8 +8,14 @@
 // share its reference count, as in D3D9: AddRef/Release on them go to the
 // texture. The device holds a reference to everything bound to it.
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include <algorithm>
 #include <atomic>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -19,6 +25,13 @@
 #include <cstdio>
 #include <cstring>
 
+#if TARGET_OS_TV
+#include "runtime/gfx/tvos_upload_ledger.h"
+#define A15_UPLOAD_PATH(p) \
+  const recomp::gfx::a15::UploadPathScope a15_path(recomp::gfx::a15::UploadPath::p)
+#else
+#define A15_UPLOAD_PATH(p) ((void)0)
+#endif
 #include "runtime/guest_alloc.h"
 #include "runtime/hle/d3d9_impl.h"
 #include "runtime/hle/hle.h"
@@ -343,6 +356,7 @@ uint32_t UnlockLevel(Texture& t, uint32_t face, uint32_t level) {
     return D3DERR_INVALIDCALL;
   Texture::Level& l = t.At(face, level);
   l.locked = false;
+  A15_UPLOAD_PATH(Unlock);
   if (t.tex && !l.lock_readonly) UploadLevel(t, face, level, l.locked_rect);
   return D3D_OK;
 }
@@ -529,6 +543,7 @@ uint32_t NewTexture(Device& d, uint32_t device, bool cube, uint32_t w, uint32_t 
 
 void FillLevel(Texture& t, uint32_t face, uint32_t level, const uint8_t* src,
                uint32_t pitch) {
+  A15_UPLOAD_PATH(Fill);
   Texture::Level& l = t.At(face, level);
   if (!LevelMem(t, l)) {
     // No guest memory for the lock shadow: the GPU side straight from
@@ -570,6 +585,7 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::UpdateTexture", D3DDev9_UpdateTexture, 
   const uint32_t extra = src->levels - dst->levels;
   const uint32_t levels = (dst->usage & D3DUSAGE_AUTOGENMIPMAP) ? 1 : dst->levels;
   gfx::Device* g = DeviceOf(dst->device)->gfx.get();
+  A15_UPLOAD_PATH(UpdateTexture);
   for (uint32_t face = 0; face < dst->Faces(); face++)
     for (uint32_t level = 0; level < levels; level++) {
       const Texture::Level& s = src->At(face, level + extra);
@@ -829,7 +845,9 @@ uint32_t CreateShader(Ctx& c, bool pixel) {
     auto p = std::make_shared<hlsl::Program>();
     std::string err;
     hlsl::TranslateOptions o;
-    o.coverage = Dev(c)->gfx->RayTracingOn();  // (alpha-cut geometry in the ray-traced scene)
+    // (Alpha-cut geometry in the ray-traced scene; the colours a kill plan follows.)
+    o.coverage = Dev(c)->gfx->RayTracingOn() || (!pixel && Dev(c)->gfx->WantsKillPlans());
+    o.kill_plan = pixel && Dev(c)->gfx->WantsKillPlans();
     if (forwarded) {
       o.ray_reflection.sampler = int(forward.sampler);
       o.ray_reflection.origin = forward.origin_input;
@@ -917,7 +935,9 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetDepthStencilSurface", D3DDev9_SetDep
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetTexture", D3DDev9_SetTexture, 3) {
   int s = SamplerIndex(Arg(c, 1));
   if (s < 0) return D3DERR_INVALIDCALL;
-  Bind(Dev(c)->textures[s], Arg(c, 2));
+  Device* d = Dev(c);
+  Bind(d->textures[s], Arg(c, 2));
+  d->bound_tex_ids[s] = d->textures[s].obj ? d->textures[s].obj->tex : 0;
   return D3D_OK;
 }
 
@@ -934,8 +954,13 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetTexture", D3DDev9_GetTexture, 3) {
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetStreamSource", D3DDev9_SetStreamSource, 5) {
   uint32_t n = Arg(c, 1);
   if (n >= 16) return D3DERR_INVALIDCALL;
-  Device::Stream& s = Dev(c)->streams[n];
+  Device* d = Dev(c);
+  Device::Stream& s = d->streams[n];
   Bind(s.buffer, Arg(c, 2));
+  if (s.buffer.obj)
+    d->bound_streams |= uint16_t(1u << n);
+  else
+    d->bound_streams &= ~uint16_t(1u << n);
   s.offset = Arg(c, 3);
   s.stride = Arg(c, 4);
   return D3D_OK;
@@ -980,8 +1005,11 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetIndices", D3DDev9_GetIndices, 2) {
 
 // A declaration replaces the FVF and the other way round (SetFVF).
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexDeclaration", D3DDev9_SetVertexDeclaration, 2) {
-  Bind(Dev(c)->decl, Arg(c, 1));
-  Dev(c)->fvf = 0;
+  Device* d = Dev(c);
+  const uint32_t g = Arg(c, 1);
+  if (d->decl.guest != g || d->fvf != 0) d->cached_inputs = nullptr;
+  Bind(d->decl, g);
+  d->fvf = 0;
   return D3D_OK;
 }
 
@@ -993,7 +1021,10 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexDeclaration", D3DDev9_GetVerte
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShader", D3DDev9_SetVertexShader, 2) {
-  Bind(Dev(c)->vs, Arg(c, 1));
+  Device* d = Dev(c);
+  const uint32_t g = Arg(c, 1);
+  if (d->vs.guest != g) d->cached_inputs = nullptr;
+  Bind(d->vs, g);
   return D3D_OK;
 }
 
@@ -1020,15 +1051,48 @@ HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShader", D3DDev9_GetPixelShader
 // float4 / int4 / BOOL. Float NaNs are kept as 0 (DXVK's float emulation
 // does the same): D3D9 hardware multiplies them by 0 to 0, while here a
 // NaN reaching a pixel spreads through everything computed from it.
+// Only bumps `version` when at least one bit actually changed, so redundant
+// per-draw constant sets do not trigger redundant GPU uniform uploads.
 template <typename T, size_t N, size_t W>
-uint32_t SetConstants(Ctx& c, T (&regs)[N][W]) {
+uint32_t SetConstants(Ctx& c, T (&regs)[N][W], uint64_t& version) {
   uint32_t start = Arg(c, 1), count = Arg(c, 3);
   if (start > N || count > N - start) return D3DERR_INVALIDCALL;
-  std::memcpy(regs[start], GPtr(Arg(c, 2)), size_t(count) * sizeof(T) * W);
-  if constexpr (std::is_same_v<T, float>) {
-    uint32_t* u = reinterpret_cast<uint32_t*>(regs[start]);
-    for (size_t i = 0; i < size_t(count) * W; i++)
-      if ((u[i] & 0x7FFFFFFFu) > 0x7F800000u) u[i] = 0;
+  if (!count) return D3D_OK;
+  const uint8_t* src_bytes = static_cast<const uint8_t*>(GPtr(Arg(c, 2)));
+  if constexpr (std::is_same_v<T, float> && W == 4) {
+    uint32_t* dst = reinterpret_cast<uint32_t*>(regs[start]);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const uint32x4_t kAbsMask = vdupq_n_u32(0x7FFFFFFFu);
+    const uint32x4_t kInf = vdupq_n_u32(0x7F800000u);
+    uint32x4_t diff = vdupq_n_u32(0);
+    for (uint32_t i = 0; i < count; i++) {
+      uint32_t tmp[4];
+      std::memcpy(tmp, src_bytes + size_t(i) * 16, 16);
+      uint32x4_t v = vld1q_u32(tmp);
+      uint32x4_t is_nan = vcgtq_u32(vandq_u32(v, kAbsMask), kInf);
+      v = vbicq_u32(v, is_nan);
+      uint32x4_t old = vld1q_u32(dst + size_t(i) * 4);
+      diff = vorrq_u32(diff, veorq_u32(v, old));
+      vst1q_u32(dst + size_t(i) * 4, v);
+    }
+    if (vmaxvq_u32(diff) != 0) version++;
+#else
+    uint32_t diff = 0;
+    for (size_t i = 0; i < size_t(count) * 4; i++) {
+      uint32_t v;
+      std::memcpy(&v, src_bytes + i * 4, 4);
+      if ((v & 0x7FFFFFFFu) > 0x7F800000u) v = 0;
+      diff |= dst[i] ^ v;
+      dst[i] = v;
+    }
+    if (diff != 0) version++;
+#endif
+  } else {
+    const size_t bytes = size_t(count) * sizeof(T) * W;
+    if (std::memcmp(regs[start], src_bytes, bytes) != 0) {
+      std::memcpy(regs[start], src_bytes, bytes);
+      version++;
+    }
   }
   return D3D_OK;
 }
@@ -1040,10 +1104,15 @@ uint32_t GetConstants(Ctx& c, T (&regs)[N][W]) {
   return D3D_OK;
 }
 template <size_t N>
-uint32_t SetBools(Ctx& c, BOOL (&regs)[N]) {
+uint32_t SetBools(Ctx& c, BOOL (&regs)[N], uint64_t& version) {
   uint32_t start = Arg(c, 1), count = Arg(c, 3);
   if (start > N || count > N - start) return D3DERR_INVALIDCALL;
-  std::memcpy(&regs[start], GPtr(Arg(c, 2)), size_t(count) * sizeof(BOOL));
+  const size_t bytes = size_t(count) * sizeof(BOOL);
+  const void* src = GPtr(Arg(c, 2));
+  if (bytes && std::memcmp(&regs[start], src, bytes) != 0) {
+    std::memcpy(&regs[start], src, bytes);
+    version++;
+  }
   return D3D_OK;
 }
 template <size_t N>
@@ -1055,33 +1124,33 @@ uint32_t GetBools(Ctx& c, BOOL (&regs)[N]) {
 }
 
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantF", D3DDev9_SetVertexShaderConstantF, 4) {
-  Dev(c)->vs_f_version++;
-  return SetConstants(c, Dev(c)->vs_f);
+  Device* d = Dev(c);
+  return SetConstants(c, d->vs_f, d->vs_f_version);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantF", D3DDev9_GetVertexShaderConstantF, 4) { return GetConstants(c, Dev(c)->vs_f); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantI", D3DDev9_SetVertexShaderConstantI, 4) {
-  Dev(c)->vs_ib_version++;
-  return SetConstants(c, Dev(c)->vs_i);
+  Device* d = Dev(c);
+  return SetConstants(c, d->vs_i, d->vs_ib_version);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantI", D3DDev9_GetVertexShaderConstantI, 4) { return GetConstants(c, Dev(c)->vs_i); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetVertexShaderConstantB", D3DDev9_SetVertexShaderConstantB, 4) {
-  Dev(c)->vs_ib_version++;
-  return SetBools(c, Dev(c)->vs_b);
+  Device* d = Dev(c);
+  return SetBools(c, d->vs_b, d->vs_ib_version);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetVertexShaderConstantB", D3DDev9_GetVertexShaderConstantB, 4) { return GetBools(c, Dev(c)->vs_b); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantF", D3DDev9_SetPixelShaderConstantF, 4) {
-  Dev(c)->ps_f_version++;
-  return SetConstants(c, Dev(c)->ps_f);
+  Device* d = Dev(c);
+  return SetConstants(c, d->ps_f, d->ps_f_version);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantF", D3DDev9_GetPixelShaderConstantF, 4) { return GetConstants(c, Dev(c)->ps_f); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantI", D3DDev9_SetPixelShaderConstantI, 4) {
-  Dev(c)->ps_ib_version++;
-  return SetConstants(c, Dev(c)->ps_i);
+  Device* d = Dev(c);
+  return SetConstants(c, d->ps_i, d->ps_ib_version);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantI", D3DDev9_GetPixelShaderConstantI, 4) { return GetConstants(c, Dev(c)->ps_i); }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::SetPixelShaderConstantB", D3DDev9_SetPixelShaderConstantB, 4) {
-  Dev(c)->ps_ib_version++;
-  return SetBools(c, Dev(c)->ps_b);
+  Device* d = Dev(c);
+  return SetBools(c, d->ps_b, d->ps_ib_version);
 }
 HLE_NAMED("d3d9.dll", "IDirect3DDevice9::GetPixelShaderConstantB", D3DDev9_GetPixelShaderConstantB, 4) { return GetBools(c, Dev(c)->ps_b); }
 

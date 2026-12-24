@@ -78,8 +78,15 @@ std::shared_ptr<Object> Lookup(uint32_t guest) {
 }
 
 uint32_t AddRef(uint32_t guest) {
+  // Lock-free fast path: valid COM callers already hold a reference, so
+  // incrementing via the slot table avoids the global mutex on hot bindings.
+  if (Object* o = Find(guest)) {
+    uint32_t r = o->refs.load(std::memory_order_relaxed);
+    while (r > 0) {
+      if (o->refs.compare_exchange_weak(r, r + 1, std::memory_order_relaxed)) return r + 1;
+    }
+  }
   std::lock_guard<std::recursive_mutex> l(g_mu);
-  // The slot first: bindings add and drop references on every draw.
   if (Object* o = Find(guest)) return ++o->refs;
   auto it = g_objects.find(guest);
   if (it == g_objects.end()) FatalF("AddRef on unknown COM object %08X", guest);
@@ -87,12 +94,18 @@ uint32_t AddRef(uint32_t guest) {
 }
 
 uint32_t Release(uint32_t guest) {
+  // Lock-free fast path when dropping a non-final reference: while r > 1 the
+  // object cannot be destroyed by another thread and no table update occurs.
+  if (Object* o = Find(guest)) {
+    uint32_t r = o->refs.load(std::memory_order_relaxed);
+    while (r > 1) {
+      if (o->refs.compare_exchange_weak(r, r - 1, std::memory_order_acq_rel)) return r - 1;
+    }
+  }
   std::shared_ptr<Object> dead;
   uint32_t left;
   {
     std::lock_guard<std::recursive_mutex> l(g_mu);
-    // Not the last: no table change. Counted down only from above 1, as
-    // ReleaseHeld may count at the same time.
     if (Object* o = Find(guest)) {
       uint32_t r = o->refs.load(std::memory_order_relaxed);
       while (r > 1)

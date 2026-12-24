@@ -17,6 +17,7 @@
 #include <map>
 #include <set>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "runtime/hle/hle.h"
@@ -31,8 +32,8 @@ namespace recomp {
 namespace {
 
 std::mutex g_handles_mu;
-std::map<uint32_t, std::shared_ptr<KObject>> g_handles;
-uint32_t g_next_handle = 0x100;
+std::vector<std::shared_ptr<KObject>> g_handles;
+constexpr uint32_t kFirstHandle = 0x100;
 
 std::mutex g_cwd_mu;
 std::string g_cwd;  // guest current directory; empty: GuestGameDir()
@@ -109,27 +110,133 @@ std::string AbsGuest(std::string p) {
   return out;
 }
 
+struct DirCacheEntry {
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  int64_t mtime_sec = 0;
+  int64_t mtime_nsec = 0;
+  uint64_t nlink = 0;
+  std::unordered_map<std::string, std::string> entries;  // lower -> actual name
+};
+
+std::mutex g_dir_cache_mu;
+std::unordered_map<std::string, DirCacheEntry> g_dir_cache;
+constexpr size_t kMaxDirCacheEntries = 512;
+
+void StatStamp(const struct stat& st, int64_t* sec, int64_t* nsec) {
+#if defined(__APPLE__)
+  *sec = int64_t(st.st_mtimespec.tv_sec);
+  *nsec = int64_t(st.st_mtimespec.tv_nsec);
+#else
+  *sec = int64_t(st.st_mtim.tv_sec);
+  *nsec = int64_t(st.st_mtim.tv_nsec);
+#endif
+}
+
+void InvalidateDirCache(const std::string& path) {
+  std::lock_guard<std::mutex> l(g_dir_cache_mu);
+  if (g_dir_cache.empty()) return;
+  g_dir_cache.erase(path);
+  size_t pos = path.find_last_of('/');
+  while (pos != std::string::npos && pos > 0) {
+    g_dir_cache.erase(path.substr(0, pos));
+    pos = path.find_last_of('/', pos - 1);
+  }
+}
+
+// Looks up `want` case-insensitively inside host directory `dir` using an
+// mtime-validated directory listing cache. Returns true if `dir` exists (and
+// sets `*found` to the matching entry name if present, else leaves `*found`
+// empty). Returns false if `dir` itself does not exist / cannot be opened.
+bool LookupInDirCached(const std::string& dir, const std::string& want, std::string* found) {
+  found->clear();
+  struct stat st;
+  if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+  int64_t sec = 0, nsec = 0;
+  StatStamp(st, &sec, &nsec);
+  const std::string lw = win32::Lower(want);
+  {
+    std::lock_guard<std::mutex> l(g_dir_cache_mu);
+    auto it = g_dir_cache.find(dir);
+    if (it != g_dir_cache.end() && it->second.dev == uint64_t(st.st_dev) &&
+        it->second.ino == uint64_t(st.st_ino) && it->second.mtime_sec == sec &&
+        it->second.mtime_nsec == nsec && it->second.nlink == uint64_t(st.st_nlink)) {
+      auto fit = it->second.entries.find(lw);
+      if (fit != it->second.entries.end()) *found = fit->second;
+      return true;
+    }
+  }
+  DIR* d = opendir(dir.c_str());
+  if (!d) return false;
+  DirCacheEntry entry;
+  entry.dev = uint64_t(st.st_dev);
+  entry.ino = uint64_t(st.st_ino);
+  entry.mtime_sec = sec;
+  entry.mtime_nsec = nsec;
+  entry.nlink = uint64_t(st.st_nlink);
+  while (dirent* e = readdir(d)) {
+    std::string lower = win32::Lower(e->d_name);
+    if (found->empty() && lower == lw) *found = e->d_name;
+    entry.entries.emplace(std::move(lower), e->d_name);
+  }
+  closedir(d);
+  std::lock_guard<std::mutex> l(g_dir_cache_mu);
+  if (g_dir_cache.size() >= kMaxDirCacheEntries) g_dir_cache.clear();
+  g_dir_cache[dir] = std::move(entry);
+  return true;
+}
+
 // Case-insensitive resolution of path components `comps` under host dir
 // `root`.
 std::string Resolve(const std::string& root, const std::vector<std::string>& comps) {
+  if (comps.empty()) return root;
+  // Fast path: check the full joined path in one stat() syscall first.
+  std::string joined = root;
+  size_t extra = 0;
+  for (const std::string& c : comps) extra += 1 + c.size();
+  joined.reserve(root.size() + extra);
+  for (const std::string& c : comps) {
+    joined.push_back('/');
+    joined += c;
+  }
+  struct stat st;
+  if (stat(joined.c_str(), &st) == 0) return joined;
+
+  // Fallback: walk components with mtime-cached case-insensitive directory
+  // lookups, stopping immediately once a parent directory does not exist.
   std::string cur = root;
+  cur.reserve(joined.size());
   for (size_t i = 0; i < comps.size(); i++) {
-    std::string want = comps[i];
-    std::string next = cur + "/" + want;
-    struct stat st;
+    const std::string& want = comps[i];
+    std::string next = cur;
+    next.push_back('/');
+    next += want;
     if (stat(next.c_str(), &st) != 0) {
-      if (DIR* d = opendir(cur.c_str())) {
-        std::string lw = win32::Lower(want);
-        while (dirent* e = readdir(d)) {
-          if (win32::Lower(e->d_name) == lw) {
-            next = cur + "/" + e->d_name;
-            break;
-          }
+      std::string matched;
+      if (!LookupInDirCached(cur, want, &matched)) {
+        // Parent directory does not exist: append remaining components directly.
+        cur = std::move(next);
+        for (size_t j = i + 1; j < comps.size(); j++) {
+          cur.push_back('/');
+          cur += comps[j];
         }
-        closedir(d);
+        return cur;
+      }
+      if (!matched.empty()) {
+        next = cur;
+        next.push_back('/');
+        next += matched;
+      } else {
+        // Component does not exist inside `cur`: append any remaining components.
+        cur = std::move(next);
+        for (size_t j = i + 1; j < comps.size(); j++) {
+          cur.push_back('/');
+          cur += comps[j];
+        }
+        return cur;
       }
     }
-    cur = next;
+    cur = std::move(next);
   }
   return cur;
 }
@@ -200,10 +307,15 @@ std::string HostPath(const std::string& guest_path, PathAccess access) {
                                                     : AbsGuest(guest_path);
   std::vector<std::string> comps;
   if (InstallComponents(g, &comps)) {
-    std::string over = Resolve(OverlayRoot(), comps);
+    const std::string overlay_root = OverlayRoot();
     if (access == PathAccess::kRead) {
-      return Exists(over) ? over : Resolve(g_proc->game_dir, comps);
+      if (Exists(overlay_root)) {
+        std::string over = Resolve(overlay_root, comps);
+        if (Exists(over)) return over;
+      }
+      return Resolve(g_proc->game_dir, comps);
     }
+    std::string over = Resolve(overlay_root, comps);
     // Mirror the parent directory into the overlay if the guest sees it.
     std::string parent = over.substr(0, over.find_last_of('/'));
     std::vector<std::string> pcomps(comps.begin(), comps.end() - (comps.empty() ? 0 : 1));
@@ -215,12 +327,15 @@ std::string HostPath(const std::string& guest_path, PathAccess access) {
     if (access == PathAccess::kUpdate && !Exists(over) && Exists(inst, &st) &&
         S_ISREG(st.st_mode))
       CopyHostFile(inst, over);
+    InvalidateDirCache(over);
     return over;
   }
   // Everything else lives in the per-user tree, by drive letter.
   std::string root = UserDataRoot();
   if (g[0] != 'C') root += std::string("/drive_") + char(std::tolower(g[0]));
-  return Resolve(root, Components(g));
+  std::string res = Resolve(root, Components(g));
+  if (access != PathAccess::kRead) InvalidateDirCache(res);
+  return res;
 }
 
 std::vector<std::string> HostDirs(const std::string& guest_dir) {
@@ -241,16 +356,16 @@ std::string NarrowPath(const std::u16string& path) {
 
 uint32_t NewHandle(std::shared_ptr<KObject> obj) {
   std::lock_guard<std::mutex> l(g_handles_mu);
-  uint32_t h = g_next_handle;
-  g_next_handle += 4;
-  g_handles[h] = std::move(obj);
+  const uint32_t h = kFirstHandle + uint32_t(g_handles.size()) * 4;
+  g_handles.push_back(std::move(obj));
   return h;
 }
 
 std::shared_ptr<KObject> GetHandle(uint32_t h) {
+  if (h < kFirstHandle || ((h - kFirstHandle) & 3u) != 0) return nullptr;
+  const size_t idx = size_t(h - kFirstHandle) >> 2;
   std::lock_guard<std::mutex> l(g_handles_mu);
-  auto it = g_handles.find(h);
-  return it == g_handles.end() ? nullptr : it->second;
+  return idx < g_handles.size() ? g_handles[idx] : nullptr;
 }
 
 int FileFd(KObject* o) {
@@ -260,8 +375,12 @@ int FileFd(KObject* o) {
 }
 
 bool CloseHandleValue(uint32_t h) {
+  if (h < kFirstHandle || ((h - kFirstHandle) & 3u) != 0) return false;
+  const size_t idx = size_t(h - kFirstHandle) >> 2;
   std::lock_guard<std::mutex> l(g_handles_mu);
-  return g_handles.erase(h) != 0;
+  if (idx >= g_handles.size() || !g_handles[idx]) return false;
+  g_handles[idx].reset();
+  return true;
 }
 
 namespace hle {
@@ -726,10 +845,12 @@ uint32_t DeleteFile(const std::string& g) {
     SetLastError(kErrorAccessDenied);
     return 0;
   }
-  if (unlink(HostPath(g, PathAccess::kWrite).c_str()) != 0) {
+  std::string path = HostPath(g, PathAccess::kWrite);
+  if (unlink(path.c_str()) != 0) {
     SetLastError(ErrnoToWin(errno));
     return 0;
   }
+  InvalidateDirCache(path);
   return 1;
 }
 HLE64("kernel32.dll", DeleteFileA, 1) { return DeleteFile(GStr(Arg(c, 0))); }
@@ -778,6 +899,8 @@ uint32_t MoveFile(const std::string& gfrom, const std::string& gto, bool replace
     SetLastError(ErrnoToWin(errno));
     return 0;
   }
+  InvalidateDirCache(from);
+  InvalidateDirCache(to);
   return 1;
 }
 
@@ -803,16 +926,19 @@ uint32_t CreateDirectory(const std::string& g) {
     SetLastError(errno == EEXIST ? kErrorAlreadyExists : ErrnoToWin(errno));
     return 0;
   }
+  InvalidateDirCache(path);
   return 1;
 }
 HLE64("kernel32.dll", CreateDirectoryA, 2) { return CreateDirectory(GStr(Arg(c, 0))); }
 HLE64("kernel32.dll", CreateDirectoryW, 2) { return CreateDirectory(WidePath(Arg(c, 0))); }
 
 uint32_t RemoveDirectory(const std::string& g) {
-  if (rmdir(HostPath(g, PathAccess::kWrite).c_str()) != 0) {
+  std::string path = HostPath(g, PathAccess::kWrite);
+  if (rmdir(path.c_str()) != 0) {
     SetLastError(ErrnoToWin(errno));
     return 0;
   }
+  InvalidateDirCache(path);
   return 1;
 }
 HLE64("kernel32.dll", RemoveDirectoryA, 1) { return RemoveDirectory(GStr(Arg(c, 0))); }

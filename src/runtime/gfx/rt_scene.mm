@@ -24,6 +24,11 @@ namespace recomp::gfx {
 // ---- meshes
 
 float HalfToFloat(uint16_t h) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  __fp16 fp;
+  std::memcpy(&fp, &h, 2);
+  return float(fp);
+#else
   const uint32_t sign = uint32_t(h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
   if (exp == 0) {  // zero or subnormal: man * 2^-24
     const float v = std::ldexp(float(man), -24);
@@ -33,6 +38,7 @@ float HalfToFloat(uint16_t h) {
   float f;
   std::memcpy(&f, &bits, 4);
   return f;
+#endif
 }
 
 namespace {
@@ -47,16 +53,6 @@ uint32_t PositionBytes(uint32_t type) {
     case 3: return 16;  // FLOAT4
     case 16: return 8;  // FLOAT16_4
     default: return 0;
-  }
-}
-
-void ReadPosition(const uint8_t* p, uint32_t type, float* o) {
-  if (type == 16) {
-    uint16_t h[3];
-    std::memcpy(h, p, 6);
-    for (int k = 0; k < 3; k++) o[k] = HalfToFloat(h[k]);
-  } else {
-    std::memcpy(o, p, 12);
   }
 }
 
@@ -170,21 +166,68 @@ bool RtReadLane(const RtAttribute& a, uint32_t v, uint32_t lane, float* out) {
 }
 
 bool RtCutTriangle(const RtGeometry& g, uint32_t first, const uint32_t tri[3], RtCutPrim* out) {
-  out->alpha = 0;
+  const uint32_t uv_bytes = g.uv.data ? RtAttributeBytes(g.uv.type) : 0;
+  const uint32_t a_bytes = g.alpha.data ? RtAttributeBytes(g.alpha.type) : 0;
+  if (g.uv.data && (!uv_bytes || g.uv.lane[0] > 3 || g.uv.lane[1] > 3)) return false;
+  if (g.alpha.data && (!a_bytes || g.alpha.lane[0] > 3)) return false;
+
+  uint32_t packed_alpha = 0;
   for (int k = 0; k < 3; k++) {
     const uint32_t v = first + tri[k];
     float u = 0.0f, w = 0.0f, a = 1.0f;
-    if (g.uv.data && (!RtReadLane(g.uv, v, g.uv.lane[0], &u) || !RtReadLane(g.uv, v, g.uv.lane[1], &w))) return false;
-    if (g.alpha.data && !RtReadLane(g.alpha, v, g.alpha.lane[0], &a)) return false;
+    if (g.uv.data) {
+      const uint64_t at = uint64_t(v) * g.uv.stride;
+      if (at + uv_bytes > g.uv.size) return false;
+      const uint8_t* p = g.uv.data + at;
+      if (g.uv.type == 1 && g.uv.lane[0] == 0 && g.uv.lane[1] == 1) {
+        std::memcpy(&u, p, 4);
+        std::memcpy(&w, p + 4, 4);
+      } else if ((g.uv.type == 15 || g.uv.type == 16) && g.uv.lane[0] == 0 && g.uv.lane[1] == 1) {
+        uint16_t h[2];
+        std::memcpy(h, p, 4);
+        u = HalfToFloat(h[0]);
+        w = HalfToFloat(h[1]);
+      } else {
+        float f[4];
+        RtFetch(p, g.uv.type, f);
+        u = f[g.uv.lane[0]];
+        w = f[g.uv.lane[1]];
+      }
+    }
+    if (g.alpha.data) {
+      const uint64_t at = uint64_t(v) * g.alpha.stride;
+      if (at + a_bytes > g.alpha.size) return false;
+      const uint8_t* p = g.alpha.data + at;
+      if (g.alpha.type == 4 && g.alpha.lane[0] == 3) {
+        // D3DCOLOR BGRA: byte 3 is already the 0..255 alpha!
+        out->uv[k][0] = u;
+        out->uv[k][1] = w;
+        packed_alpha |= uint32_t(p[3]) << (8 * k);
+        continue;
+      }
+      float f[4];
+      RtFetch(p, g.alpha.type, f);
+      a = f[g.alpha.lane[0]];
+    }
     out->uv[k][0] = u;
     out->uv[k][1] = w;
     const float c = std::isnan(a) ? 0.0f : std::clamp(a, 0.0f, 1.0f);
-    out->alpha |= uint32_t(std::lround(c * 255.0f)) << (8 * k);
+    packed_alpha |= uint32_t(c * 255.0f + 0.5f) << (8 * k);
   }
+  out->alpha = packed_alpha;
   return true;
 }
 
 uint16_t FloatToHalf(float f) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  uint32_t x;
+  std::memcpy(&x, &f, 4);
+  if ((x & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t(((x >> 16) & 0x8000u) | 0x7E00u);  // canonical NaN
+  __fp16 fp = __fp16(f);
+  uint16_t h;
+  std::memcpy(&h, &fp, 2);
+  return h;
+#else
   uint32_t x;
   std::memcpy(&x, &f, 4);
   const uint32_t sign = (x >> 16) & 0x8000u, ax = x & 0x7FFFFFFFu;
@@ -202,19 +245,25 @@ uint16_t FloatToHalf(float f) {
   const uint32_t rem = ax & 0x1FFFu;
   if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) r++;
   return uint16_t(sign | r);
+#endif
 }
 
 uint32_t RtOctNormal(const float n[3]) {
   double x = n[0], y = n[1], z = n[2];
   const double s = std::fabs(x) + std::fabs(y) + std::fabs(z);
   if (!(s > 0) || !std::isfinite(s)) return 0;
-  x /= s, y /= s, z /= s;
+  const double inv = 1.0 / s;
+  x *= inv, y *= inv, z *= inv;
   if (z < 0) {
     const double ox = (1 - std::fabs(y)) * (x >= 0 ? 1 : -1), oy = (1 - std::fabs(x)) * (y >= 0 ? 1 : -1);
     x = ox, y = oy;
   }
   // As MSL's pack_float_to_snorm2x16: round(clamp(v, -1, 1) * 32767).
-  auto snorm = [](double v) { return uint32_t(uint16_t(int16_t(std::lround(std::clamp(v, -1.0, 1.0) * 32767.0)))); };
+  auto snorm = [](double v) {
+    const double sc = std::clamp(v, -1.0, 1.0) * 32767.0;
+    const int16_t q = int16_t(sc >= 0.0 ? sc + 0.5 : sc - 0.5);
+    return uint32_t(uint16_t(q));
+  };
   return snorm(x) | snorm(y) << 16;
 }
 
@@ -254,10 +303,22 @@ bool RtIndexRange(const RtGeometry& g, uint32_t* first, uint32_t* count) {
   uint32_t lo = 0, hi = n - 1;
   if (g.indices) {
     lo = UINT32_MAX, hi = 0;
-    for (uint32_t i = 0; i < n; i++) {
-      const uint32_t v = IndexAt(g, i);
-      lo = std::min(lo, v);
-      hi = std::max(hi, v);
+    if (g.index_size == 2) {
+      const auto* p = static_cast<const uint8_t*>(g.indices);
+      for (uint32_t i = 0; i < n; i++) {
+        uint16_t v;
+        std::memcpy(&v, p + size_t(i) * 2, 2);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    } else {
+      const auto* p = static_cast<const uint8_t*>(g.indices);
+      for (uint32_t i = 0; i < n; i++) {
+        uint32_t v;
+        std::memcpy(&v, p + size_t(i) * 4, 4);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
     }
   }
   const int64_t a = int64_t(g.base_vertex) + lo, b = int64_t(g.base_vertex) + hi;
@@ -325,6 +386,28 @@ uint32_t RtCaptureStart(uint32_t first, int32_t base_vertex, bool in_place) {
 
 void RtTriangles(const RtGeometry& g, uint32_t first, uint32_t* out) {
   const int64_t bias = int64_t(g.base_vertex) - int64_t(first);
+  if (g.prim == 4) {
+    const size_t n = size_t(g.primitives) * 3;
+    if (!g.indices) {
+      for (size_t i = 0; i < n; i++) out[i] = uint32_t(int64_t(i) + bias);
+      return;
+    }
+    const auto* p = static_cast<const uint8_t*>(g.indices);
+    if (g.index_size == 2) {
+      for (size_t i = 0; i < n; i++) {
+        uint16_t v;
+        std::memcpy(&v, p + i * 2, 2);
+        out[i] = uint32_t(int64_t(v) + bias);
+      }
+      return;
+    }
+    for (size_t i = 0; i < n; i++) {
+      uint32_t v;
+      std::memcpy(&v, p + i * 4, 4);
+      out[i] = uint32_t(int64_t(v) + bias);
+    }
+    return;
+  }
   for (uint32_t t = 0; t < g.primitives; t++) {
     uint32_t c[3];
     Corners(g, t, c);
@@ -343,6 +426,7 @@ bool RtGather(const RtGeometry& g, RtGathered* o) {
   if (count <= std::max<size_t>(n * 4, 65536)) {
     // A table over the range, in the order of first use.
     o->remap.assign(count, UINT32_MAX);
+    o->used.reserve(std::min<size_t>(count, n));
     for (uint32_t& i : o->indices) {
       uint32_t& r = o->remap[i];
       if (r == UINT32_MAX) {
@@ -360,10 +444,26 @@ bool RtGather(const RtGeometry& g, RtGathered* o) {
     for (uint32_t& i : o->indices)
       i = uint32_t(std::lower_bound(o->used.begin(), o->used.end(), i) - o->used.begin());
   }
-  o->positions.resize(o->used.size() * 4);
-  for (size_t v = 0; v < o->used.size(); v++) {
-    ReadPosition(g.positions + size_t(first + o->used[v]) * g.stride, g.type, &o->positions[v * 4]);
-    o->positions[v * 4 + 3] = 0.0f;
+  const size_t nv = o->used.size();
+  o->positions.resize(nv * 4);
+  float* dst = o->positions.data();
+  const uint32_t* used = o->used.data();
+  const uint8_t* base = g.positions + size_t(first) * g.stride;
+  const size_t stride = g.stride;
+  if (g.type == 16) {
+    for (size_t v = 0; v < nv; v++) {
+      uint16_t h[3];
+      std::memcpy(h, base + size_t(used[v]) * stride, 6);
+      dst[v * 4 + 0] = HalfToFloat(h[0]);
+      dst[v * 4 + 1] = HalfToFloat(h[1]);
+      dst[v * 4 + 2] = HalfToFloat(h[2]);
+      dst[v * 4 + 3] = 0.0f;
+    }
+  } else {
+    for (size_t v = 0; v < nv; v++) {
+      std::memcpy(dst + v * 4, base + size_t(used[v]) * stride, 12);
+      dst[v * 4 + 3] = 0.0f;
+    }
   }
   return true;
 }
@@ -1440,15 +1540,17 @@ class MetalRtScene final : public RtScene {
     }
     // The triangles and primitive data made on the CPU, kept by `key` for
     // the next frames' draws of the same (their positions alone change):
-    // gathering the UVs took 10-25 ns a triangle, every frame.
+    // gathering the UVs took 10-25 ns a triangle, every frame. Also caches
+    // opaque captured meshes' index lists (e.g. skinned cars/peds in RT
+    // shadow mode) and builds into L1-cached CPU memory before a single
+    // sequential write to write-combined GPU memory `u.cpu`.
     const size_t region = stride ? prim_at + size_t(tris) * stride : tri_bytes;
-    const bool keep = (cut || hit) && key && key->attr_version && (!g.indices || key->index_version);
+    const bool keep = key && (!g.indices || key->index_version) && (!(cut || hit) || key->attr_version);
     CapPrims* kept = nullptr;
     if (keep)
       if (auto it = cap_prims_.find(*key); it != cap_prims_.end() && it->second.stride == stride &&
                                            it->second.bytes.size() == region)
         kept = &it->second;
-    auto* tri = reinterpret_cast<uint32_t*>(u.cpu);
     // (UVs that cannot be read, of a draw not alpha-cut: zeros, and no
     // albedo.)
     bool uvs = true;
@@ -1457,39 +1559,45 @@ class MetalRtScene final : public RtScene {
       uvs = kept->uvs;
       kept->last_frame = frame_;
       stats_.capture_prims_reused++;
-    } else {
+    } else if (cut || hit || keep) {
+      if (cap_scratch_.size() < region) cap_scratch_.resize(region);
+      uint8_t* dst = cap_scratch_.data();
+      auto* tri = reinterpret_cast<uint32_t*>(dst);
       RtTriangles(g, first, tri);
-    }
-    if ((cut || hit) && !kept)
-      for (uint32_t t = 0; t < tris; t++) {
-        RtCutPrim cp;
-        if (!RtCutTriangle(g, first, tri + size_t(t) * 3, &cp)) {
-          if (cut) {
-            SkipCapture(RtSkip::BadIndices);
-            return {};
+      if (cut || hit)
+        for (uint32_t t = 0; t < tris; t++) {
+          RtCutPrim cp;
+          if (!RtCutTriangle(g, first, tri + size_t(t) * 3, &cp)) {
+            if (cut) {
+              SkipCapture(RtSkip::BadIndices);
+              return {};
+            }
+            cp = RtCutPrim{};
+            cp.alpha = 0xFFFFFFu;
+            uvs = false;
           }
-          cp = RtCutPrim{};
-          cp.alpha = 0xFFFFFFu;
-          uvs = false;
+          if (hit) {
+            // (The normal and LOD constant made on the GPU with the positions.)
+            const float zero[3] = {};
+            RtHitPrim hp;
+            RtHitTriangle(cp, zero, zero, zero, &hp);
+            std::memcpy(dst + prim_at + size_t(t) * stride, &hp, sizeof hp);
+          } else {
+            std::memcpy(dst + prim_at + size_t(t) * stride, &cp, sizeof cp);
+          }
         }
-        if (hit) {
-          // (The normal and LOD constant made on the GPU with the positions.)
-          const float zero[3] = {};
-          RtHitPrim hp;
-          RtHitTriangle(cp, zero, zero, zero, &hp);
-          std::memcpy(u.cpu + prim_at + size_t(t) * stride, &hp, sizeof hp);
-        } else {
-          std::memcpy(u.cpu + prim_at + size_t(t) * stride, &cp, sizeof cp);
-        }
+      std::memcpy(u.cpu, dst, region);
+      if (keep && cap_prim_bytes_ + region <= kCapturePrimBytes) {
+        CapPrims& c = cap_prims_[*key];
+        cap_prim_bytes_ -= c.bytes.size();
+        c.bytes.assign(dst, dst + region);
+        c.stride = stride;
+        c.uvs = uvs;
+        c.last_frame = frame_;
+        cap_prim_bytes_ += region;
       }
-    if (keep && !kept && cap_prim_bytes_ + region <= kCapturePrimBytes) {
-      CapPrims& c = cap_prims_[*key];
-      cap_prim_bytes_ -= c.bytes.size();
-      c.bytes.assign(u.cpu, u.cpu + region);
-      c.stride = stride;
-      c.uvs = uvs;
-      c.last_frame = frame_;
-      cap_prim_bytes_ += region;
+    } else {
+      RtTriangles(g, first, reinterpret_cast<uint32_t*>(u.cpu));
     }
     FrameSlot& s = slots_[serial_ % kSlots];
     const auto [cb, v0] = CaptureSpace(s, count);
@@ -3600,36 +3708,85 @@ class MetalRtScene final : public RtScene {
     }();
     const float ext = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
     if (off || !(ext > kPieceMin) || tris < kPieceMinTriangles || tri->size() < size_t(tris) * 3) return;
-    std::vector<uint64_t> keyed(tris);
+
+    // Precompute shifted centroids once; find the smallest cell size with <= kPieceMax
+    // unique cells using an O(N) early-exit stack hash table, then counting-sort into
+    // the <= 48 cells in a single O(N) pass (avoiding repeated O(N log N) std::sort).
+    std::vector<float> cen(size_t(tris) * 3);
+    const uint32_t* tdata = tri->data();
+    const float* pdata = pos.data();
+    for (uint32_t t = 0; t < tris; t++) {
+      const float* a = pdata + size_t(tdata[t * 3]) * 4;
+      const float* b = pdata + size_t(tdata[t * 3 + 1]) * 4;
+      const float* c = pdata + size_t(tdata[t * 3 + 2]) * 4;
+      cen[size_t(t) * 3 + 0] = (a[0] + b[0] + c[0]) * (1.0f / 3.0f) - lo[0];
+      cen[size_t(t) * 3 + 1] = (a[1] + b[1] + c[1]) * (1.0f / 3.0f) - lo[1];
+      cen[size_t(t) * 3 + 2] = (a[2] + b[2] + c[2]) * (1.0f / 3.0f) - lo[2];
+    }
+
+    constexpr uint32_t kHashSize = 128;  // power of 2, > 2 * kPieceMax
+    constexpr uint32_t kHashMask = kHashSize - 1;
+    constexpr uint64_t kEmptyKey = UINT64_MAX;
+    uint64_t ht_key[kHashSize];
+    uint8_t ht_val[kHashSize];
+    uint64_t uniq[kPieceMax];
+    uint32_t nuniq = 0;
+    std::vector<uint8_t> tri_bucket(tris);
+
     for (float cell = kPieceCell;; cell *= 1.5f) {
+      const float inv_cell = 1.0f / cell;
+      std::fill(ht_key, ht_key + kHashSize, kEmptyKey);
+      nuniq = 0;
+      bool overflow = false;
       for (uint32_t t = 0; t < tris; t++) {
-        uint64_t key = 0;
-        for (int k = 0; k < 3; k++) {
-          const float c = (pos[size_t((*tri)[t * 3]) * 4 + k] + pos[size_t((*tri)[t * 3 + 1]) * 4 + k] +
-                           pos[size_t((*tri)[t * 3 + 2]) * 4 + k]) /
-                          3.0f;
-          const uint64_t at = uint64_t(std::clamp((c - lo[k]) / cell, 0.0f, 1023.0f));
-          key = key * 1024 + at;
+        const uint64_t x = uint64_t(std::clamp(cen[size_t(t) * 3 + 0] * inv_cell, 0.0f, 1023.0f));
+        const uint64_t y = uint64_t(std::clamp(cen[size_t(t) * 3 + 1] * inv_cell, 0.0f, 1023.0f));
+        const uint64_t z = uint64_t(std::clamp(cen[size_t(t) * 3 + 2] * inv_cell, 0.0f, 1023.0f));
+        const uint64_t key = (x << 20) | (y << 10) | z;
+        uint32_t slot = uint32_t((key * 0x9E3779B97F4A7C15ull) >> 57) & kHashMask;
+        while (ht_key[slot] != kEmptyKey && ht_key[slot] != key) slot = (slot + 1) & kHashMask;
+        if (ht_key[slot] == kEmptyKey) {
+          if (nuniq >= kPieceMax) {
+            overflow = true;
+            break;
+          }
+          ht_key[slot] = key;
+          ht_val[slot] = uint8_t(nuniq);
+          uniq[nuniq++] = key;
         }
-        keyed[t] = key << 32 | t;
+        tri_bucket[t] = ht_val[slot];
       }
-      std::sort(keyed.begin(), keyed.end());
-      uint32_t cells = 0;
-      for (uint32_t t = 0; t < tris; t++) cells += t == 0 || (keyed[t] >> 32) != (keyed[t - 1] >> 32);
-      if (cells <= kPieceMax) break;
+      if (!overflow) break;
+    }
+    if (nuniq <= 1) return;
+
+    // Sort the <= 48 unique cell keys to preserve exact canonical piece order.
+    uint32_t order[kPieceMax];
+    for (uint32_t i = 0; i < nuniq; i++) order[i] = i;
+    std::sort(order, order + nuniq, [&](uint32_t a, uint32_t b) { return uniq[a] < uniq[b]; });
+    uint8_t remap[kPieceMax];
+    for (uint32_t i = 0; i < nuniq; i++) remap[order[i]] = uint8_t(i);
+
+    uint32_t counts[kPieceMax] = {};
+    for (uint32_t t = 0; t < tris; t++) {
+      const uint8_t b = remap[tri_bucket[t]];
+      tri_bucket[t] = b;
+      counts[b]++;
+    }
+    uint32_t offsets[kPieceMax];
+    uint32_t sum = 0;
+    runs->reserve(nuniq);
+    for (uint32_t i = 0; i < nuniq; i++) {
+      offsets[i] = sum;
+      runs->emplace_back(sum, counts[i]);
+      sum += counts[i];
     }
     std::vector<uint32_t> sorted(size_t(tris) * 3);
     for (uint32_t t = 0; t < tris; t++) {
-      const uint32_t from = uint32_t(keyed[t]);
-      for (int k = 0; k < 3; k++) sorted[size_t(t) * 3 + k] = (*tri)[size_t(from) * 3 + k];
-      if (t == 0 || (keyed[t] >> 32) != (keyed[t - 1] >> 32))
-        runs->emplace_back(t, 1u);
-      else
-        runs->back().second++;
-    }
-    if (runs->size() <= 1) {
-      runs->clear();
-      return;
+      const uint32_t dst = offsets[tri_bucket[t]]++;
+      sorted[size_t(dst) * 3 + 0] = tdata[size_t(t) * 3 + 0];
+      sorted[size_t(dst) * 3 + 1] = tdata[size_t(t) * 3 + 1];
+      sorted[size_t(dst) * 3 + 2] = tdata[size_t(t) * 3 + 2];
     }
     std::copy(sorted.begin(), sorted.end(), tri->begin());
   }
@@ -3895,6 +4052,7 @@ class MetalRtScene final : public RtScene {
   };
   static constexpr uint64_t kCapturePrimBytes = 64ull << 20;
   std::unordered_map<RtMeshKey, CapPrims, RtMeshKeyHash> cap_prims_;
+  std::vector<uint8_t> cap_scratch_;  // cached-RAM staging for AddCaptured (avoids WC readbacks)
   uint64_t cap_prim_bytes_ = 0;
   std::vector<std::unique_ptr<RtBlas>> retired_;
   std::vector<RtBlas*> lru_;  // Sweep and Trim's working list

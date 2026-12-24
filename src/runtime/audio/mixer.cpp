@@ -10,6 +10,10 @@
 #include <cstring>
 #include <string>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "runtime/audio/dump.h"
 #include "runtime/audio/spatial_output.h"
 #include "runtime/log.h"
@@ -19,7 +23,7 @@ namespace recomp::audio {
 
 namespace {
 
-constexpr int kChunk = 1024;  // frames decoded / mixed at a time
+constexpr int kChunk = 512;  // frames decoded / mixed at a time (10.7 ms at 48 kHz)
 constexpr double kPi = 3.14159265358979323846;
 
 // The low-pass EAX hardware puts on a path whose 5 kHz level is below its
@@ -387,6 +391,14 @@ Mixer::~Mixer() = default;
 
 bool Mixer::Open(int rate, int channels) {
   if (stream_ || spatial_) return true;
+  // Request a 512-frame device buffer (or 256 in low-latency mode) unless the
+  // user explicitly configured SDL_AUDIO_DEVICE_SAMPLE_FRAMES. Cuts speaker
+  // latency in half on CoreAudio (default 1024 frames = 21.3 ms).
+  if (!SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
+    const char* ll = std::getenv("RECOMP_LOW_LATENCY");
+    const bool low_lat = ll && *ll != '\0' && *ll != '0';
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, low_lat ? "256" : "512");
+  }
   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
     WarnF("audio: SDL audio init failed: %s\n", SDL_GetError());
     return false;
@@ -598,7 +610,9 @@ void Mixer::Close() {
 // they let the thread come back from a stall of 40 ms without silence,
 // mixing several periods in the one wake it gets.
 void Mixer::SizeRing(int request, int largest) {
-  period_ = std::max(int(std::lround(rate_ * kPeriodMs / 1000.0)), 1);
+  const char* ll = std::getenv("RECOMP_LOW_LATENCY");
+  const double period_ms = (ll && *ll != '\0' && *ll != '0') ? 5.0 : kPeriodMs;
+  period_ = std::max(int(std::lround(rate_ * period_ms / 1000.0)), 1);
   request_frames_ = request;
   // A 5.1 mix's device may change as the game runs: room for the largest
   // requests a device makes (the fill itself follows the device).
@@ -906,7 +920,124 @@ void Mixer::MixVoice(Voice& v, float* out, int frames, bool reverb) {
       wet = scale / 2048.0f;
     }
   }
-  for (int i = 0; i < frames; i++) {
+  int i = 0;
+  // Fast path: 1:1 sample rate, unbanded, no digital reverb send. Mixes
+  // contiguous decoded frames straight from v.buf_ with NEON FMA (4 floats
+  // per iteration) and falls back to the scalar loop only at buffer refills
+  // or pass boundaries.
+  if (!banded && wet == 0.0f && step == 1.0 && v.frac_ == 0.0 && !v.at_end_) {
+    const int ch = v.src->channels();
+    if (ch == 1 || ch == 2) {
+      while (i < frames && !v.at_end_) {
+        const size_t avail = v.buf_.size() / size_t(ch) - v.buf_head_;
+        const int run = std::min(frames - i, int(avail));
+        if (run < 2) {
+          // Refill v.buf_ or handle pass end via one scalar step.
+          const float sl = v.a_[0], sr = v.a_[1];
+          v.cur_l_ += dl;
+          v.cur_r_ += dr;
+          out[2 * i] += sl * v.cur_l_;
+          out[2 * i + 1] += sr * v.cur_r_;
+          v.a_[0] = v.b_[0];
+          v.a_[1] = v.b_[1];
+          v.pos_++;
+          if (!Fetch(v, v.b_)) {
+            v.at_end_ = true;
+            v.b_[0] = v.a_[0];
+            v.b_[1] = v.a_[1];
+          }
+          i++;
+          continue;
+        }
+        // Frame i uses v.a_, frame i+1 uses v.b_, frames i+2..i+run-1 use
+        // v.buf_[head .. head+run-3], then v.a_/v.b_ load head+run-2/+run-1.
+        v.cur_l_ += dl;
+        v.cur_r_ += dr;
+        out[2 * i] += v.a_[0] * v.cur_l_;
+        out[2 * i + 1] += v.a_[1] * v.cur_r_;
+        v.cur_l_ += dl;
+        v.cur_r_ += dr;
+        out[2 * (i + 1)] += v.b_[0] * v.cur_l_;
+        out[2 * (i + 1) + 1] += v.b_[1] * v.cur_r_;
+
+        const float* src = &v.buf_[v.buf_head_ * size_t(ch)];
+        const int body = run - 2;
+        float* dst = out + 2 * (i + 2);
+        int k = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        if (body >= 2) {
+          const float g_init[4] = {v.cur_l_ + dl, v.cur_r_ + dr,
+                                   v.cur_l_ + 2.0f * dl, v.cur_r_ + 2.0f * dr};
+          const float dg_init[4] = {2.0f * dl, 2.0f * dr, 2.0f * dl, 2.0f * dr};
+          float32x4_t g = vld1q_f32(g_init);
+          const float32x4_t dg = vld1q_f32(dg_init);
+          if (ch == 2 && !v.positional) {
+            for (; k + 2 <= body; k += 2) {
+              float32x4_t s = vld1q_f32(src + 2 * k);
+              float32x4_t o = vld1q_f32(dst + 2 * k);
+              vst1q_f32(dst + 2 * k, vfmaq_f32(o, s, g));
+              g = vaddq_f32(g, dg);
+            }
+          } else if (ch == 1) {
+            for (; k + 2 <= body; k += 2) {
+              float32x2_t m = vld1_f32(src + k);
+              float32x4_t s = vcombine_f32(vdup_lane_f32(m, 0), vdup_lane_f32(m, 1));
+              float32x4_t o = vld1q_f32(dst + 2 * k);
+              vst1q_f32(dst + 2 * k, vfmaq_f32(o, s, g));
+              g = vaddq_f32(g, dg);
+            }
+          } else {
+            // Stereo positional folded to mono: 0.5 * (L + R) duplicated.
+            const float32x2_t half = vdup_n_f32(0.5f);
+            for (; k + 2 <= body; k += 2) {
+              float32x4_t raw = vld1q_f32(src + 2 * k);
+              float32x2_t sum = vpadd_f32(vget_low_f32(raw), vget_high_f32(raw));
+              float32x2_t avg = vmul_f32(sum, half);
+              float32x4_t s = vcombine_f32(vdup_lane_f32(avg, 0), vdup_lane_f32(avg, 1));
+              float32x4_t o = vld1q_f32(dst + 2 * k);
+              vst1q_f32(dst + 2 * k, vfmaq_f32(o, s, g));
+              g = vaddq_f32(g, dg);
+            }
+          }
+          v.cur_l_ += float(k) * dl;
+          v.cur_r_ += float(k) * dr;
+        }
+#endif
+        for (; k < body; k++) {
+          float sl, sr;
+          if (ch == 1) {
+            sl = sr = src[k];
+          } else if (v.positional) {
+            sl = sr = 0.5f * (src[2 * k] + src[2 * k + 1]);
+          } else {
+            sl = src[2 * k];
+            sr = src[2 * k + 1];
+          }
+          v.cur_l_ += dl;
+          v.cur_r_ += dr;
+          dst[2 * k] += sl * v.cur_l_;
+          dst[2 * k + 1] += sr * v.cur_r_;
+        }
+        auto load_frame = [&](size_t idx, float* fdst) {
+          const float* fp = src + idx * size_t(ch);
+          if (ch == 1) {
+            fdst[0] = fdst[1] = fp[0];
+          } else if (v.positional) {
+            fdst[0] = fdst[1] = 0.5f * (fp[0] + fp[1]);
+          } else {
+            fdst[0] = fp[0];
+            fdst[1] = fp[1];
+          }
+        };
+        load_frame(size_t(run - 2), v.a_);
+        load_frame(size_t(run - 1), v.b_);
+        v.buf_head_ += size_t(run);
+        v.pos_ += run;
+        i += run;
+      }
+    }
+  }
+  for (; i < frames; i++) {
     float f = float(v.frac_);
     float sl = v.a_[0] + (v.b_[0] - v.a_[0]) * f;
     float sr = v.a_[1] + (v.b_[1] - v.a_[1]) * f;
@@ -1032,11 +1163,32 @@ void Mixer::Mix(float* out, int frames) {
                                                   -2147483648.0, 2147483647.0)));
     reverb_out_.assign(size_t(frames) * 2, 0);
     digital_.Render(wet_int_.data(), frames, reverb_out_.data(), true);
-    for (int i = 0; i < 2 * frames; i++) st[i] += float(reverb_out_[i]) / DigitalReverb::kScale;
+    const int n2 = 2 * frames;
+    const float inv_scale = 1.0f / DigitalReverb::kScale;
+    int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vinv = vdupq_n_f32(inv_scale);
+    for (; i + 4 <= n2; i += 4) {
+      float32x4_t r = vcvtq_f32_s32(vld1q_s32(reverb_out_.data() + i));
+      float32x4_t s = vld1q_f32(st + i);
+      vst1q_f32(st + i, vfmaq_f32(s, r, vinv));
+    }
+#endif
+    for (; i < n2; i++) st[i] += float(reverb_out_[i]) * inv_scale;
   }
   mixed_ += uint64_t(frames);
   if (bed) AddStereoToBed(st, out, frames);
-  for (int i = 0; i < channels_ * frames; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
+  const int total = channels_ * frames;
+  int i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+  const float32x4_t vmin = vdupq_n_f32(-1.0f);
+  const float32x4_t vmax = vdupq_n_f32(1.0f);
+  for (; i + 4 <= total; i += 4) {
+    float32x4_t v = vld1q_f32(out + i);
+    vst1q_f32(out + i, vminq_f32(vmaxq_f32(v, vmin), vmax));
+  }
+#endif
+  for (; i < total; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
 }
 
 // A source of more than two channels, frames in the 5.1 mix's order: each

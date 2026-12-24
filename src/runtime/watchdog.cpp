@@ -27,6 +27,7 @@ namespace recomp {
 
 thread_local const char* t_wd_hle_name = nullptr;
 thread_local uint64_t t_wd_hle_ret = 0;
+constinit thread_local InsideImport t_inside{};
 
 namespace {
 
@@ -84,12 +85,15 @@ void OnDumpSignal(int) {
   }
   int fd = g_dump_fd.load();
   if (fd >= 0) {
-    if (const char* n = t_wd_hle_name) {
+    const auto in = [fd](const char* n, uint64_t ret) {
+      if (!n) return;
       char buf[160];
       std::snprintf(buf, sizeof buf, "in import (last entered): %s, called from guest %08llX\n",
-                    n, (unsigned long long)t_wd_hle_ret);
+                    n, (unsigned long long)ret);
       WriteAll(fd, buf);
-    }
+    };
+    in(t_wd_hle_name, t_wd_hle_ret);
+    in(t_inside.name, t_inside.ret);
     void* frames[512];
     int n = backtrace(frames, 512);
     backtrace_symbols_fd(frames, n, fd);

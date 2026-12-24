@@ -280,7 +280,8 @@ if(APPLE)
     TARGET_DIRECTORY recomp_gfx PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-std=c++20")
   target_link_libraries(recomp_gfx PRIVATE "-framework Metal" "-framework MetalFX"
                         "-framework QuartzCore" "-framework Foundation" "-framework AVFoundation"
-                        "-framework CoreMedia" "-framework CoreVideo")
+                        "-framework CoreMedia" "-framework CoreVideo"
+                        "-framework CoreGraphics" "-framework ImageIO")
   if(RECOMP_IOS)
     target_link_libraries(recomp_gfx PRIVATE "-framework UIKit")
   else()
@@ -469,6 +470,24 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
 else()
   set(RECOMP_HOST_CPU "" CACHE STRING "-mcpu for lifted code (empty: the compiler's default)")
 endif()
+
+# Hot host runtime dylibs: -O3 (and -mcpu / ThinLTO when enabled) in
+# Release / RelWithDebInfo builds. Precision-sensitive libraries (recomp_x87,
+# softfloat) and per-file -ffp-contract=off sources (digital_reverb, miles65,
+# d3dx9) keep their exact flags.
+set(_recomp_hot_dylibs recomp_image recomp_runtime recomp_gfx recomp_d3d9 recomp_hlsl)
+if(TARGET recomp_audio)
+  list(APPEND _recomp_hot_dylibs recomp_audio)
+endif()
+foreach(_lib IN LISTS _recomp_hot_dylibs)
+  target_compile_options(${_lib} PRIVATE
+    $<$<CONFIG:Release,RelWithDebInfo>:-O3>
+    $<$<AND:$<BOOL:${RECOMP_HOST_CPU}>,$<CONFIG:Release,RelWithDebInfo>>:-mcpu=${RECOMP_HOST_CPU}>)
+  if(RECOMP_LTO)
+    target_compile_options(${_lib} PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-flto=thin>)
+    target_link_options(${_lib} PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-flto=thin>)
+  endif()
+endforeach()
 
 # recomp_add_lifted(<target> <dir>): an OBJECT library of the lifter's
 # output in <dir> (globbed, so re-run cmake after lifting), with the

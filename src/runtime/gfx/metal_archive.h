@@ -43,6 +43,13 @@
 // only if the loaded shards do not have them. Two processes with the same
 // scope: the one that opens it second only looks things up.
 //
+// Closed shards (Options::lazy): opening an archive makes Metal unpack all
+// of it and keep that, in memory that is not given back when the archive is
+// released (on an A15 some 4 to 7 MB for each MB of file), while Metal's own
+// cache mostly has the pipelines anyway. So only the keys are read, pipelines
+// are made without the shards, and these are opened only once Metal's cache
+// proves empty: when pipelines they list take as long as compiling does.
+//
 // Failures cost only time: a shard that does not load is removed; a save
 // that fails leaves the files as they were and is tried again at the next
 // save (two in a row stop saving for the run); shards whose own pipelines
@@ -56,6 +63,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -100,6 +108,11 @@ class PipelineArchive : public std::enable_shared_from_this<PipelineArchive> {
     // New pipelines kept to be saved at most (more are not kept: saves
     // that keep failing must not hold every shader's library).
     unsigned max_unsaved = 1024;
+    // The shards of earlier runs left closed until they are needed (above):
+    // opened after kColdBuilds pipelines they list each took cold_ms or more,
+    // if that is at least a quarter of those looked for.
+    bool lazy = false;
+    double cold_ms = 5.0;
   };
 
   struct Stats {
@@ -111,12 +124,14 @@ class PipelineArchive : public std::enable_shared_from_this<PipelineArchive> {
     uint64_t save_bytes = 0;
     uint64_t saves = 0;  // done (in all)
     size_t shards = 0;  // loaded and looked in
+    size_t closed = 0;  // listed only (Options::lazy)
   };
 
   // Shards whose own pipelines (by their keys) have been looked for this
   // many times (fewer for small shards, at least 8) and never found are
   // outdated.
   static constexpr uint64_t kStaleMisses = 64;
+  static constexpr uint64_t kColdBuilds = 4;
 
   // Loading starts at once, on the archive's queue.
   static std::shared_ptr<PipelineArchive> Open(id<MTLDevice> dev, Options o);
@@ -186,6 +201,7 @@ class PipelineArchive : public std::enable_shared_from_this<PipelineArchive> {
   // Evict and Remove: their callers'). `final`: Close's save (else none
   // once closing has begun).
   void Load();
+  void OpenShards(const std::map<int, std::string>& mine);
   void Save(bool final = false);
   bool SaveShard();
   void Evict(int keep);
@@ -195,6 +211,8 @@ class PipelineArchive : public std::enable_shared_from_this<PipelineArchive> {
   void Used(int n);  // any thread
 
   void SaveLater();
+  // Any thread: a pipeline of a closed shard was made without it, in `ns`.
+  void MadeWithoutShard(uint64_t ns);
   void Log(const char* kind, const std::string& msg);
 
   id<MTLDevice> dev_;
@@ -210,10 +228,13 @@ class PipelineArchive : public std::enable_shared_from_this<PipelineArchive> {
   std::unordered_set<int> used_;              // shards marked used this run
   bool loaded_ = false;
   std::condition_variable loaded_cv_;
+  std::map<int, std::string> waiting_;  // closed shards: number -> path
   std::unordered_set<uint64_t> keys_;  // kept this run
   std::vector<Entry> run_;             // this run's shard: its pipelines
   size_t saved_upto_ = 0;              // run_[0, saved_upto_) are in its file
 
+  std::atomic<bool> lazy_{false};  // there are closed shards
+  std::atomic<uint64_t> lazy_made_{0}, lazy_slow_{0};
   std::atomic<bool> closing_{false}, closed_{false};
   std::atomic<bool> stale_{false};
   std::atomic<bool> writer_{false};
